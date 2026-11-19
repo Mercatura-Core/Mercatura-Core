@@ -269,6 +269,7 @@ BOOST_AUTO_TEST_CASE(chunked_file_decoding)
             BOOST_CHECK_EXCEPTION(decode(), std::ios_base::failure,
                 [](const auto& e) { return Reason(e, "bad-blk-witness-items"); });
         }
+        BOOST_CHECK_EQUAL(completed.fclose(), 0);
     }
 }
 
