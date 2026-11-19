@@ -470,7 +470,9 @@ Transport::BytesToSend PQTransport::GetBytesToSend(bool have_next) const noexcep
 {
     std::lock_guard lock(m_mutex);
     if (m_failed || m_context->Stopped()) return {{}, false, m_type};
-    return {std::span{m_send}.subspan(m_send_pos), m_established && have_next, m_type};
+    // Completing M5 installs the send cipher, so a queued application message
+    // will be sendable after these bytes even though it is still gated now.
+    return {std::span{m_send}.subspan(m_send_pos), have_next && (m_established || m_final_send), m_type};
 }
 void PQTransport::MarkBytesSent(size_t count) noexcept
 {

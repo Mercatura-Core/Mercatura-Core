@@ -100,10 +100,14 @@ BOOST_AUTO_TEST_CASE(m5_coalesced_packet_and_no_early_application)
         BOOST_REQUIRE(Clock::now() < deadline); BOOST_REQUIRE(i.Poll()); BOOST_REQUIRE(r.Poll());
         auto [wire, more, type] = i.GetBytesToSend(false);
         if (wire.size() == 60) {
+            BOOST_CHECK(!more);
+            BOOST_CHECK(std::get<1>(i.GetBytesToSend(true)));
             CSerializedNetMsg early; early.m_type = "ping";
             BOOST_CHECK(!i.SetMessageToSend(early)); BOOST_CHECK(!r.GetInfo().pq_encrypted);
             m5.assign(wire.begin(),wire.end());
             i.MarkBytesSent(59); BOOST_CHECK(!i.GetInfo().pq_encrypted);
+            BOOST_CHECK(std::get<1>(i.GetBytesToSend(true)));
+            BOOST_CHECK(!i.SetMessageToSend(early));
             i.MarkBytesSent(1); BOOST_CHECK(i.GetInfo().pq_encrypted);
             break;
         }
