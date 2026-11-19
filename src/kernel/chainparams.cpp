@@ -57,10 +57,8 @@ static CBlock CreateGenesisBlock(const char* pszTimestamp, const CScript& genesi
 }
 
 /**
- * Build the Mercatura development genesis block.
+ * Build a Mercatura genesis block with an unspendable output.
  *
- * These parameters are temporary during development and will be regenerated
- * after the final proof-of-work, difficulty, and emission rules are locked.
  * The genesis coinbase output is intentionally unspendable.
  */
 static CBlock CreateGenesisBlock(const char* pszTimestamp, const char* pszOutput, uint32_t nTime, uint32_t nNonce, uint32_t nBits, int32_t nVersion, const CAmount& genesisReward)
@@ -90,6 +88,8 @@ class CMainParams : public CChainParams {
 public:
     CMainParams() {
         m_chain_type = ChainType::MAIN;
+        consensus.nMercaHashV2Height = 0;
+        consensus.nMercaWeaveHeight = 0;
         consensus.nInitialBlockCapacityBytes = MERCATURA_INITIAL_BLOCK_CAPACITY_BYTES;
         consensus.nWitnessResourceHeight = 0;
         consensus.nBlockUndoHeight = 0;
@@ -103,7 +103,7 @@ public:
         consensus.CSVHeight = 1; // Active from the first post-genesis block.
         consensus.SegwitHeight = 0; // Active from genesis.
         consensus.MinBIP9WarningHeight = 0;
-        consensus.powLimit = uint256{"7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"}; // Temporary MercaHash development ceiling.
+        consensus.powLimit = uint256{"000fffff00000000000000000000000000000000000000000000000000000000"};
         consensus.nPowTargetSpacing = 150; // 2.5 minutes
         consensus.nBIP94TimewarpInterval = 2016;
         consensus.nVersionBitsWarningPeriod = 2016;
@@ -145,23 +145,22 @@ public:
         m_assumed_blockchain_size = 0;
         m_assumed_chain_state_size = 0;
 
-        // Mercatura mainnet genesis phrase is permanent. The current
-        // development nBits remains provisional until launch-hardware
-        // MercaHash benchmarking is complete.
+        // Permanent CPU-verified MercaHash V2 mainnet genesis and phrase.
+        // The nominal 50 MCA OP_RETURN output is intentionally unspendable.
         genesis = CreateGenesisBlock(
             "012b30242c31233b612b20336d1360",
             "012b30242c31233b612b20336d1360",
-            1788680812,
-            1,
-            0x207fffff,
+            1796101200,
+            26616,
+            0x1f00ffff,
             1,
             50 * COIN);
         consensus.hashGenesisBlock = genesis.GetHash();
-        assert(consensus.hashGenesisBlock == uint256{"cd797c78731d68a82b664b3e359a2e69508ea873fe5747b686488589cc7d6f15"});
+        assert(consensus.hashGenesisBlock == uint256{"e10822155d7901d42232ed8a75eff88ab6016a8aac7805d6fa9012ccb952f3e3"});
         assert(genesis.hashMerkleRoot == uint256{"b0c99eda385fbc3314f2e877cb2a563ad9d22d6dd18f80fac9653c2f65a8caa6"});
 
-        // Mercatura development starts without DNS or fixed seeds.
-        // Early networks use manual addnode/connect configuration.
+        // Mainnet starts without DNS or fixed seeds.
+        // Launch nodes use explicit addnode/connect configuration.
         vSeeds.clear();
         vFixedSeeds.clear();
 

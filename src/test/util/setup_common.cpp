@@ -215,10 +215,16 @@ BasicTestingSetup::BasicTestingSetup(const ChainType chainType, TestOpts opts)
         noui_connect();
         noui_connected = true;
     }
+    if (opts.simulate_pow) {
+        m_previous_fuzz_determinism = g_enable_dynamic_fuzz_determinism.load();
+    }
 }
 
 BasicTestingSetup::~BasicTestingSetup()
 {
+    if (m_previous_fuzz_determinism) {
+        g_enable_dynamic_fuzz_determinism = *m_previous_fuzz_determinism;
+    }
     m_node.ecc_context.reset();
     m_node.kernel.reset();
     if (!EnableFuzzDeterminism()) {
@@ -351,6 +357,17 @@ TestingSetup::TestingSetup(
     RegisterAllCoreRPCCommands(tableRPC);
 
     LoadVerifyActivateChainstate();
+
+    // Initialize ordinary validation workers/callbacks and the real genesis
+    // before enabling the PoW stand-in for subsequent synthetic history.
+    if (opts.simulate_pow) {
+        g_enable_dynamic_fuzz_determinism = true;
+        if (EnableFuzzDeterminism()) {
+            LogInfo("TEST ONLY: simulated PoW; targets, DGW, script checks and emission are unchanged");
+        } else {
+            LogInfo("PoW simulation unavailable without ABORT_ON_FAILED_ASSUME; using real PoW");
+        }
+    }
 
     if (!opts.setup_net) return;
 

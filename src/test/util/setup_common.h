@@ -61,6 +61,9 @@ struct TestOpts {
     bool setup_validation_interface{true};
     bool min_validation_cache{false}; // Equivalent of -maxsigcachebytes=0
     std::function<void(kernel::BlockManagerOpts&)> blockman_opts{};
+    /** Test-only SHA256d top-bit PoW stand-in for long mainnet histories.
+     * Targets, DGW, scripts and emission remain real; never use for PoW vectors. */
+    bool simulate_pow{false};
 };
 
 /** Basic testing setup.
@@ -102,6 +105,8 @@ struct BasicTestingSetup {
      * @see https://github.com/bitcoin/bitcoin/issues/25055 for additional context.
      */
     ArgsManager m_args;
+private:
+    std::optional<bool> m_previous_fuzz_determinism;
 };
 
 /** Testing setup that performs all steps up until right before

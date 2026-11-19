@@ -18,7 +18,7 @@ NETWORKS = (
     {
         "arg": "main",
         "rpc_chain": "main",
-        "genesis": "cd797c78731d68a82b664b3e359a2e69508ea873fe5747b686488589cc7d6f15",
+        "genesis": "e10822155d7901d42232ed8a75eff88ab6016a8aac7805d6fa9012ccb952f3e3",
         "address_prefix": "mca1z",
     },
     {
@@ -136,8 +136,12 @@ class MercaturaNetworkIdentityTest(BitcoinTestFramework):
                 "-listen=0",
                 "-dnsseed=0",
                 "-discover=0",
+                "-networkactive=0",
                 "-printtoconsole=0",
             ]
+            if chain == "main":
+                # Isolated launch-time simulation; never alter the host clock.
+                cmd.append("-mocktime=1796101350")
 
             process = subprocess.Popen(
                 cmd,

@@ -4,6 +4,8 @@
 #include <chainparams.h>
 #include <addresstype.h>
 #include <consensus/validation.h>
+#include <consensus/consensus.h>
+#include <consensus/mercaweave.h>
 #include <headerssync.h>
 #include <interfaces/mining.h>
 #include <interfaces/handler.h>
@@ -68,7 +70,7 @@ BOOST_AUTO_TEST_CASE(boundary_wrong_versions_forks_and_cache)
     for (const int h : {1, 2}) BOOST_CHECK(GetPoWVersion(params, h) == mercahash::Version::V1);
     for (const int h : {3, 4, 103}) BOOST_CHECK(GetPoWVersion(params, h) == mercahash::Version::V2);
     ArgsManager public_args;
-    for (const auto type : {ChainType::MAIN, ChainType::TESTNET4, ChainType::SIGNET}) {
+    for (const auto type : {ChainType::TESTNET4, ChainType::SIGNET}) {
         BOOST_CHECK(!CreateChainParams(public_args, type)->GetConsensus().nMercaHashV2Height);
     }
     const auto first{Header(Params().GenesisBlock(), 1, 1)};
@@ -180,7 +182,7 @@ BOOST_AUTO_TEST_CASE(network_defaults_and_v2_genesis_are_explicit)
 {
     ArgsManager args;
     PoWHashContext context;
-    for (const auto chain : {ChainType::MAIN, ChainType::TESTNET4, ChainType::SIGNET}) {
+    for (const auto chain : {ChainType::TESTNET4, ChainType::SIGNET}) {
         const auto network{CreateChainParams(args, chain)};
         BOOST_CHECK(!network->GetConsensus().nMercaHashV2Height);
         for (const int64_t height : {0, 1, 100, std::numeric_limits<int>::max()})
@@ -204,6 +206,37 @@ BOOST_AUTO_TEST_CASE(network_defaults_and_v2_genesis_are_explicit)
     const auto transition{CreateChainParams(args, ChainType::REGTEST)};
     BOOST_CHECK(transition->GenesisBlock().GetHash() == historical->GenesisBlock().GetHash());
 }
+BOOST_AUTO_TEST_CASE(mainnet_v2_and_mercaweave_from_genesis)
+{
+    BOOST_REQUIRE(!EnableFuzzDeterminism());
+    ArgsManager args;
+    const auto main{CreateChainParams(args, ChainType::MAIN)};
+    const auto& consensus{main->GetConsensus()};
+    BOOST_REQUIRE(consensus.nMercaHashV2Height == 0);
+    BOOST_REQUIRE(consensus.nMercaWeaveHeight == 0);
+    for (const int height : {0, 1, 2, 24, 25, std::numeric_limits<int>::max()}) {
+        BOOST_CHECK(GetPoWVersion(consensus, height) == mercahash::Version::V2);
+        BOOST_CHECK(Consensus::MercaWeaveActive(consensus, height));
+    }
+    BOOST_CHECK(!Consensus::MercaWeaveActive(consensus, -1));
+    BOOST_CHECK_EQUAL(GetMaxBlockCapacityBytes(consensus, 0), 4'194'304ULL);
+    BOOST_CHECK_EQUAL(GetMaxBlockCapacityBytes(consensus, 1'051'199), 4'194'304ULL);
+    BOOST_CHECK_EQUAL(GetMaxBlockCapacityBytes(consensus, 1'051'200), 8'388'608ULL);
+    BOOST_CHECK_EQUAL(GetMaxBlockCapacityBytes(consensus, 8'409'600), 1'073'741'824ULL);
+    BOOST_CHECK_EQUAL(consensus.nPowTargetSpacing, 150);
+    BOOST_CHECK_EQUAL(consensus.nDGWPastBlocks, 24);
+    BOOST_CHECK(!consensus.fPowAllowMinDifficultyBlocks);
+    PoWHashContext context;
+    // Verify the permanent fixture with actual CPU proof, outside simulations.
+    BOOST_CHECK(CheckProofOfWork(main->GenesisBlock(), consensus, context, 0));
+    auto v1 = consensus;
+    v1.nMercaHashV2Height.reset();
+    BOOST_CHECK(!CheckProofOfWork(main->GenesisBlock(), v1, context, 0));
+    BOOST_CHECK_EQUAL(main->GenesisBlock().nBits, 0x1f00ffffU);
+    BOOST_CHECK_EQUAL(consensus.powLimit.GetHex(), "000fffff00000000000000000000000000000000000000000000000000000000");
+    BOOST_CHECK(!CheckProofOfWork(main->GenesisBlock(), consensus, context));
+}
+
 BOOST_AUTO_TEST_CASE(genesis_proof_remains_real_during_simulated_history)
 {
     ArgsManager args;

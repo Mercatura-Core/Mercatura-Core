@@ -3063,8 +3063,8 @@ BOOST_AUTO_TEST_CASE(mercatura_pq_precomputed_hashes)
         {
             ChainType::MAIN,
             "mainnet",
-            "cd797c78731d68a82b664b3e359a2e69508ea873fe5747b686488589cc7d6f15",
-            "96890765a6418de83ac0453bc262a8e9b13476725d9bc0e3c6e475d462ee8f63b730cf7287bf53e532a2ce427a6c2a2c",
+            "e10822155d7901d42232ed8a75eff88ab6016a8aac7805d6fa9012ccb952f3e3",
+            "e3d666d7b4cd776111a95255157ebdbf7b8b2193cee0cefef05cdf86b6eb420e26b8dde6759c594bc43e46dffe5cb85d",
         },
         {
             ChainType::TESTNET,

@@ -28,8 +28,9 @@ using node::BlockAssembler;
 namespace validation_block_tests {
 struct MinerTestingSetup : public TestingSetup {
     explicit MinerTestingSetup(
-        ChainType chain_type = ChainType::REGTEST)
-        : TestingSetup{chain_type} {}
+        ChainType chain_type = ChainType::REGTEST,
+        TestOpts opts = {})
+        : TestingSetup{chain_type, opts} {}
 
     std::shared_ptr<CBlock> Block(const uint256& prev_hash);
     std::shared_ptr<const CBlock> GoodBlock(const uint256& prev_hash);
@@ -42,7 +43,7 @@ struct MinerTestingSetup : public TestingSetup {
 
 struct MainDgwReorgTestingSetup : public MinerTestingSetup {
     MainDgwReorgTestingSetup()
-        : MinerTestingSetup{ChainType::MAIN} {}
+        : MinerTestingSetup{ChainType::MAIN, {.extra_args = {"-mocktime=1796116200"}, .simulate_pow = true}} {}
 };
 } // namespace validation_block_tests
 
@@ -154,7 +155,8 @@ std::shared_ptr<CBlock> MinerTestingSetup::FinalizeBlock(std::shared_ptr<CBlock>
     while (!CheckProofOfWork(
         *pblock,
         Params().GetConsensus(),
-        m_pow_hash_context)) {
+        m_pow_hash_context,
+        int64_t{prev_block->nHeight} + 1)) {
         ++(pblock->nNonce);
     }
 
@@ -2204,8 +2206,8 @@ BOOST_AUTO_TEST_CASE(mercatura_dgw_reorg_uses_winning_branch_history)
     // -----------------------------------------------------------------
     // Branch A: 25 slow blocks, each 300 seconds apart.
     //
-    // This branch becomes active first. Its DGW history wants an easier
-    // target, but the result is capped at mainnet powLimit.
+    // This branch becomes active first. Its DGW history makes block 25
+    // twice as easy as the launch target, within the permanent ceiling.
     //
     // genesis -- A1 -- ... -- A25
     // -----------------------------------------------------------------
@@ -2247,12 +2249,9 @@ BOOST_AUTO_TEST_CASE(mercatura_dgw_reorg_uses_winning_branch_history)
             &a_next,
             consensus)};
 
-    const uint32_t pow_limit_bits{
-        UintToArith256(consensus.powLimit).GetCompact()};
-
     BOOST_CHECK_EQUAL(
         a_next_bits,
-        pow_limit_bits);
+        0x1f0228f3U);
 
     // -----------------------------------------------------------------
     // Branch B: independently build 25 fast blocks, each 60 seconds
@@ -2286,9 +2285,9 @@ BOOST_AUTO_TEST_CASE(mercatura_dgw_reorg_uses_winning_branch_history)
     //
     //     24 * 60 = 1440 seconds
     //
-    // powLimit * 1440 / 3600 gives canonical compact 0x20333332.
+    // Launch target * 1440 / 3600 gives canonical compact 0x1e666600.
     constexpr uint32_t EXPECTED_B25_BITS{
-        0x20333332U};
+        0x1e666600U};
 
     BOOST_CHECK_EQUAL(
         branch_b.back()->nBits,
@@ -2301,8 +2300,8 @@ BOOST_AUTO_TEST_CASE(mercatura_dgw_reorg_uses_winning_branch_history)
     // Calculate B26 while B is still only a header/side branch.
     //
     // Its 24-target window contains B25's harder target followed by
-    // B24..B2 at powLimit. Applying the established DGW recurrence and
-    // B25-B1 = 1440 second span gives canonical compact 0x2030be0d.
+    // B24..B2 at the launch target. Applying the established recurrence
+    // and B25-B1 = 1440 seconds gives canonical compact 0x1e617bba.
     CBlockHeader b_next_before;
     b_next_before.nTime =
         branch_b.back()->GetBlockTime() + 60;
@@ -2314,7 +2313,7 @@ BOOST_AUTO_TEST_CASE(mercatura_dgw_reorg_uses_winning_branch_history)
             consensus)};
 
     constexpr uint32_t EXPECTED_B_NEXT_BITS{
-        0x2030be0dU};
+        0x1e617bbaU};
 
     BOOST_CHECK_EQUAL(
         b_next_bits_before,

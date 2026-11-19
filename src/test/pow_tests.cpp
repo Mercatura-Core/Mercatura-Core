@@ -57,7 +57,7 @@ BOOST_AUTO_TEST_CASE(public_testnet_mercahash_v2_17000)
         BOOST_CHECK_EQUAL(GetNextWorkRequired(&history.back(), &next, consensus),
                           GetNextWorkRequired(&history.back(), &next, v1_params));
     }
-    for (const auto chain : {ChainType::MAIN, ChainType::SIGNET, ChainType::TESTNET4, ChainType::REGTEST}) {
+    for (const auto chain : {ChainType::SIGNET, ChainType::TESTNET4, ChainType::REGTEST}) {
         const auto other{CreateChainParams(*m_node.args, chain)};
         BOOST_CHECK(!other->GetConsensus().nMercaHashV2Height.has_value());
     }
@@ -115,6 +115,28 @@ BOOST_AUTO_TEST_CASE(dgw_startup_holds_launch_difficulty)
     BOOST_CHECK_EQUAL(
         GetNextWorkRequired(&blocks.back(), &next_block, consensus),
         START_BITS);
+}
+
+BOOST_AUTO_TEST_CASE(permanent_mainnet_startup_window)
+{
+    const auto main = CreateChainParams(*m_node.args, ChainType::MAIN);
+    const auto& consensus = main->GetConsensus();
+    // Target/timestamp simulation only; no block mining or PoW shortcut.
+    for (const auto [spacing, expected25] : {
+             std::pair{1, 0x1e555500U},
+             std::pair{150, 0x1f00ffffU},
+             std::pair{1000, 0x1f02fffdU}}) {
+        auto blocks = BuildDGWChain(25, main->GenesisBlock().nBits,
+                                    main->GenesisBlock().nTime, spacing);
+        for (int parent = 0; parent < 24; ++parent) {
+            CBlockHeader next;
+            next.nTime = blocks[parent].nTime + spacing;
+            BOOST_CHECK_EQUAL(GetNextWorkRequired(&blocks[parent], &next, consensus), 0x1f00ffffU);
+        }
+        CBlockHeader next;
+        next.nTime = blocks.back().nTime + spacing;
+        BOOST_CHECK_EQUAL(GetNextWorkRequired(&blocks.back(), &next, consensus), expected25);
+    }
 }
 
 BOOST_AUTO_TEST_CASE(dgw_first_activation_nominal_spacing)
@@ -557,10 +579,8 @@ BOOST_AUTO_TEST_CASE(dgw_pow_limit_ceiling)
         CreateChainParams(*m_node.args, ChainType::MAIN);
     const auto& consensus = main_params->GetConsensus();
 
-    // During MercaHash development, mainnet uses an intentionally easy
-    // temporary PoW ceiling so genesis and consensus tests are practical.
-    // Final launch difficulty and powLimit will be benchmarked separately.
-    constexpr uint32_t POW_LIMIT_BITS{0x207fffffU};
+    // The permanent mainnet ceiling has a canonical compact representation.
+    constexpr uint32_t POW_LIMIT_BITS{0x1f0fffffU};
 
     auto blocks = BuildDGWChain(
         25,
@@ -1125,7 +1145,7 @@ BOOST_AUTO_TEST_CASE(mercahash_development_genesis_miner)
             }
 
             const uint256 pow_hash{
-                pow_context.GetHash(genesis)};
+                pow_context.GetHash(genesis, GetPoWVersion(params->GetConsensus(), 0))};
 
             BOOST_TEST_MESSAGE(
                 "========================================");
@@ -1197,7 +1217,7 @@ BOOST_AUTO_TEST_CASE(mercahash_genesis_pow)
             PoWHashContext pow_context;
 
             const uint256 pow_hash{
-                pow_context.GetHash(genesis)};
+                pow_context.GetHash(genesis, GetPoWVersion(params->GetConsensus(), 0))};
 
             const bool valid{
                 CheckProofOfWorkImpl(
@@ -1233,7 +1253,7 @@ BOOST_AUTO_TEST_CASE(mercahash_genesis_pow)
             BOOST_CHECK_MESSAGE(
                 valid,
                 network_name
-                    << " genesis does not satisfy MercaHash-v1");
+                    << " genesis does not satisfy its selected MercaHash version");
         };
 
     check_genesis(
@@ -1275,13 +1295,13 @@ BOOST_AUTO_TEST_CASE(mercahash_genesis_vectors)
         {
             ChainType::MAIN,
             "main",
-            1788680812U,
-            1U,
-            0x207fffffU,
+            1796101200U,
+            26616U,
+            0x1f00ffffU,
             1,
-            uint256{"cd797c78731d68a82b664b3e359a2e69508ea873fe5747b686488589cc7d6f15"},
+            uint256{"e10822155d7901d42232ed8a75eff88ab6016a8aac7805d6fa9012ccb952f3e3"},
             uint256{"b0c99eda385fbc3314f2e877cb2a563ad9d22d6dd18f80fac9653c2f65a8caa6"},
-            uint256{"5c448423ce7720ab03860668416887a60b00c827edf31c57c48f9f12fd407afe"},
+            uint256{"00006ee96f02120302d8bd2adc28827f09a27fe15c873e9aae5ea3e3be64748c"},
         },
         {
             ChainType::TESTNET,
@@ -1337,7 +1357,7 @@ BOOST_AUTO_TEST_CASE(mercahash_genesis_vectors)
 
             PoWHashContext pow_context;
             const uint256 pow_hash{
-                pow_context.GetHash(genesis)};
+                pow_context.GetHash(genesis, GetPoWVersion(params->GetConsensus(), 0))};
 
             BOOST_CHECK_EQUAL(pow_hash, vector.pow_hash);
 

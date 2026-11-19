@@ -9,10 +9,13 @@
 #include <consensus/consensus.h>
 #include <consensus/tx_verify.h>
 #include <crypto/common.h>
+#include <crypto/mercatura_pqderive.h>
+#include <crypto/mercatura_pqkey.h>
 #include <policy/policy.h>
 #include <script/pqgroup_context.h>
 #include <test/util/setup_common.h>
 #include <validation.h>
+#include <util/strencodings.h>
 
 #include <boost/test/unit_test.hpp>
 
@@ -24,6 +27,9 @@ struct MercaWeaveSetup : BasicTestingSetup {
 };
 struct TestnetMercaWeaveSetup : TestingSetup {
     TestnetMercaWeaveSetup() : TestingSetup(ChainType::TESTNET) {}
+};
+struct MainnetMercaWeaveSetup : TestingSetup {
+    MainnetMercaWeaveSetup() : TestingSetup(ChainType::MAIN) {}
 };
 
 struct GroupFixture {
@@ -60,7 +66,7 @@ BOOST_FIXTURE_TEST_SUITE(mercaweave_activation_tests, MercaWeaveSetup)
 
 BOOST_AUTO_TEST_CASE(public_testnet_schedule_and_regtest_boundaries)
 {
-    for (const auto chain : {ChainType::MAIN, ChainType::TESTNET4, ChainType::SIGNET, ChainType::REGTEST}) {
+    for (const auto chain : {ChainType::TESTNET4, ChainType::SIGNET, ChainType::REGTEST}) {
         ArgsManager args;
         const auto params = CreateChainParams(args, chain);
         BOOST_CHECK(!params->GetConsensus().nMercaWeaveHeight);
@@ -97,6 +103,114 @@ BOOST_AUTO_TEST_CASE(public_testnet_schedule_and_regtest_boundaries)
     for (const auto chain : {ChainType::MAIN, ChainType::TESTNET, ChainType::TESTNET4, ChainType::SIGNET}) {
         BOOST_CHECK_THROW(CreateChainParams(forbidden, chain), std::runtime_error);
     }
+}
+
+BOOST_FIXTURE_TEST_CASE(mainnet_script_enforcement_from_genesis, MainnetMercaWeaveSetup)
+{
+    GroupFixture f;
+    auto corrupted = f.tx;
+    corrupted.vin[0].scriptWitness.stack[0][0] ^= 1;
+    const auto valid = MakeTransactionRef(f.tx);
+    const auto invalid = MakeTransactionRef(corrupted);
+    const auto& genesis = Params().GetConsensus().hashGenesisBlock;
+    CBlockIndex index;
+    index.phashBlock = &genesis;
+    LOCK(cs_main);
+    ValidationCache cache{1 << 20, 1 << 20};
+    for (const int height : {0, 1, 2, 24, 25}) {
+        index.nHeight = height;
+        const auto flags = GetBlockScriptFlags(index, *m_node.chainman);
+        BOOST_CHECK(flags & SCRIPT_VERIFY_MERCAWEAVE);
+        BOOST_REQUIRE(mercaweave::IsolatedExecution::ForConsensus(Params().GetConsensus(), height));
+        PrecomputedTransactionData valid_data, invalid_data;
+        TxValidationState valid_state, invalid_state;
+        BOOST_CHECK_MESSAGE(CheckInputScripts(*valid, valid_state, f.coins, flags, true, true,
+                                             valid_data, cache, nullptr, genesis), valid_state.ToString());
+        BOOST_CHECK(!CheckInputScripts(*invalid, invalid_state, f.coins, flags, true, true,
+                                      invalid_data, cache, nullptr, genesis));
+    }
+}
+
+BOOST_FIXTURE_TEST_CASE(mainnet_wallet_and_group_vectors, MainnetMercaWeaveSetup)
+{
+    // Public test seed; expected values independently reproduced with Python
+    // hashlib/hmac and canonical wire encoding in Phase 3 evidence.
+    mercaweave::B32 master{}, genesis{};
+    for (unsigned i{0}; i < master.size(); ++i) master[i] = i;
+    const auto& id = Params().GetConsensus().hashGenesisBlock;
+    std::copy(id.begin(), id.end(), genesis.begin());
+    const auto native_seed = DeriveMercaturaPQChildSeed(master, id, 0, 0, 0);
+    BOOST_REQUIRE(native_seed);
+    BOOST_CHECK_EQUAL(HexStr(*native_seed), "273172c0056ac6f4d3e74dabff352ea1ea321a0addd34de3505266ea45949564");
+    mercaweave::KeyPair native(*native_seed);
+    MercaturaPQKeyCommitment native_commitment{};
+    BOOST_REQUIRE(ComputeMercaturaPQKeyCommitmentV1(native_commitment, native.pk));
+    BOOST_CHECK_EQUAL(HexStr(native_commitment), "5770cbd3ae8852933289b0482ce728113e2ffb1c07a41d4451f345ab48f35629");
+    const auto seed = mercaweave::Derive(master, genesis, 0, 0, 0);
+    const auto nonce0 = mercaweave::Derive(master, genesis, 0, 0, 0, 0);
+    const auto nonce1 = mercaweave::Derive(master, genesis, 0, 0, 0, 1);
+    BOOST_CHECK_EQUAL(HexStr(seed), "0cb428f1570d266ce4a7a39d498f3ebdb74e741ae5008b514a99600c55ba2166");
+    BOOST_CHECK_EQUAL(HexStr(nonce0), "e5e7a6ea1cfbfe589e667cc1753d8234e13622d1b5bdb589cd289f4e2c8b00eb");
+    BOOST_CHECK_EQUAL(HexStr(nonce1), "b2d05ac19e4052c9bab2cb483df3b167095103d0062c1c662240f687c7aea611");
+    mercaweave::KeyPair key(seed);
+    BOOST_CHECK_EQUAL(HexStr(mercaweave::Commitment(genesis, key.pk, nonce0)), "31c4f38bb14acdf21d466ef15e7dfd00c2e57d1eda4511fcf85b0aba4b0c18de");
+    CMutableTransaction tx;
+    tx.vin.resize(2);
+    std::vector<CTxOut> spent;
+    for (unsigned i{0}; i < 2; ++i) {
+        tx.vin[i].prevout = COutPoint{Txid::FromUint256(uint256{static_cast<uint8_t>(i + 1)}), 0};
+        spent.emplace_back(100, mercaweave::Output(genesis, key.pk, i ? nonce1 : nonce0));
+    }
+    tx.vin[0].scriptWitness.stack = {mercaweave::Bytes(3309), mercaweave::Bytes(key.pk.begin(), key.pk.end()), mercaweave::Bytes(nonce0.begin(), nonce0.end())};
+    tx.vin[1].scriptWitness.stack = {mercaweave::Bytes(nonce1.begin(), nonce1.end()), mercaweave::Bytes(4)};
+    tx.vout.emplace_back(190, CScript{} << OP_TRUE);
+    const auto map = mercaweave::Reconstruct(tx, spent);
+    const auto hashes = mercaweave::TransactionHashes(tx, spent, genesis, map);
+    BOOST_CHECK_EQUAL(HexStr(hashes.tx), "d96a014a5bb825cfbcaa7d34a28904eee44fd526fd201369e9d36dcc6a95c2003092eb20c12099ab6779164eb70c3677");
+    BOOST_CHECK_EQUAL(HexStr(mercaweave::Digest(genesis, hashes, map.groups[0])), "4f9d078d090b3723b3c5c0ca6495691dc41611f08bdc527f708eb5898d8c884f2bfd8b12564e6d20ba8983602112d5ef");
+    mercaweave::Sign(tx, spent, genesis, {std::cref(key)}, [](auto& randomness) { randomness.fill(0); return true; });
+    BOOST_CHECK(mercaweave::Verify(tx, spent, genesis).valid);
+    auto wrong = genesis;
+    wrong[0] ^= 1;
+    BOOST_CHECK(!mercaweave::Verify(tx, spent, wrong).valid);
+}
+
+BOOST_FIXTURE_TEST_CASE(mainnet_mixed_v2_v3_authorization, MainnetMercaWeaveSetup)
+{
+    GroupFixture f;
+    MercaturaPQKeyCommitment commitment{};
+    BOOST_REQUIRE(ComputeMercaturaPQKeyCommitmentV1(commitment, f.key.pk));
+    const CScript native = CScript{} << OP_2 << std::vector<unsigned char>(commitment.begin(), commitment.end());
+    f.tx.vin.emplace_back(COutPoint{Txid::FromUint256(uint256{3}), 0});
+    f.spent.emplace_back(100, native);
+    f.coins.AddCoin(f.tx.vin.back().prevout, Coin{CTxOut{f.spent.back()}, 1, false}, false);
+    f.tx.vin.back().scriptWitness.stack = {mercaweave::Bytes(3309), mercaweave::Bytes(f.key.pk.begin(), f.key.pk.end())};
+    mercaweave::Sign(f.tx, f.spent, f.genesis, {std::cref(f.key)}, [](auto& randomness) { randomness.fill(0); return true; });
+    PrecomputedTransactionData data;
+    data.Init(f.tx, std::vector<CTxOut>{f.spent}, true);
+    const auto& genesis = Params().GetConsensus().hashGenesisBlock;
+    MercaturaPQHash384 digest{};
+    BOOST_REQUIRE(ComputeMercaturaPQAuthDigestV1(digest, f.tx, 2, genesis, data));
+    const auto signature = mercaweave::SignDigest(digest, f.key, mercaweave::B32{}, "Mercatura/PQAuth/v1");
+    f.tx.vin[2].scriptWitness.stack[0].assign(signature.begin(), signature.end());
+    CBlockIndex index;
+    index.phashBlock = &genesis;
+    index.nHeight = 1;
+    LOCK(cs_main);
+    const auto flags = GetBlockScriptFlags(index, *m_node.chainman);
+    ValidationCache cache{1 << 20, 1 << 20};
+    const auto check = [&] {
+        const auto tx = MakeTransactionRef(f.tx);
+        PrecomputedTransactionData fresh;
+        TxValidationState state;
+        return CheckInputScripts(*tx, state, f.coins, flags, true, true, fresh, cache, nullptr, genesis);
+    };
+    BOOST_CHECK(check());
+    f.tx.vin[2].scriptWitness.stack[0][0] ^= 1;
+    BOOST_CHECK(!check());
+    f.tx.vin[2].scriptWitness.stack[0][0] ^= 1;
+    f.tx.vin[0].scriptWitness.stack[0][0] ^= 1;
+    BOOST_CHECK(!check());
 }
 
 BOOST_FIXTURE_TEST_CASE(public_testnet_script_enforcement, TestnetMercaWeaveSetup)

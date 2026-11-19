@@ -45,7 +45,8 @@ class MercaturaWitnessResourceTest(BitcoinTestFramework):
         self.setup_clean_chain = True
         self.uses_wallet = True
         self.wallet_names = [False, False, False]
-        self.extra_args = [["-chain=main", "-listen=1"] for _ in range(2)] + [[]]
+        # Fixed process-local launch time permits the future permanent genesis.
+        self.extra_args = [["-chain=main", "-listen=1", "-mocktime=1796101350"] for _ in range(2)] + [[]]
         self.extra_init = [{}, {}, {"chain": "testnet"}]
 
     def skip_test_if_missing_module(self):
@@ -100,7 +101,7 @@ class MercaturaWitnessResourceTest(BitcoinTestFramework):
         miner, receiver, testnet = self.nodes
         for node in (miner, receiver):
             assert_equal(node.getblockchaininfo()["chain"], "main")
-            assert_equal(node.getbestblockhash(), "cd797c78731d68a82b664b3e359a2e69508ea873fe5747b686488589cc7d6f15")
+            assert_equal(node.getbestblockhash(), "e10822155d7901d42232ed8a75eff88ab6016a8aac7805d6fa9012ccb952f3e3")
         miner.createwallet("pq")
         address = miner.get_wallet_rpc("pq").getnewaddress()
         assert address.startswith("mca1z")

@@ -3,12 +3,14 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include <addresstype.h>
+#include <chainparams.h>
 #include <coins.h>
 #include <common/system.h>
 #include <consensus/consensus.h>
 #include <consensus/merkle.h>
 #include <consensus/tx_verify.h>
 #include <interfaces/mining.h>
+#include <node/blockstorage.h>
 #include <node/miner.h>
 #include <policy/policy.h>
 #include <test/util/random.h>
@@ -29,6 +31,7 @@
 #include <test/util/setup_common.h>
 
 #include <memory>
+#include <thread>
 #include <vector>
 
 #include <boost/test/unit_test.hpp>
@@ -40,6 +43,9 @@ using node::BlockAssembler;
 
 namespace miner_tests {
 struct MinerTestingSetup : public TestingSetup {
+    // Exercise long mainnet template histories with real targets and DGW,
+    // but simulated PoW and a test clock after the permanent genesis.
+    MinerTestingSetup() : TestingSetup{ChainType::MAIN, {.extra_args = {"-mocktime=1796101200"}, .simulate_pow = true}} {}
     // Reuse one lazily allocated MercaHash scratchpad throughout each test.
     PoWHashContext m_pow_hash_context;
 
@@ -773,10 +779,12 @@ BOOST_AUTO_TEST_CASE(CreateNewBlock_validity)
         {
             // A block template does not have proof-of-work, but it might pass
             // verification by coincidence. Grind the nonce if needed:
+            const int64_t height{WITH_LOCK(cs_main, return int64_t{Assert(m_node.chainman->m_blockman.LookupBlockIndex(block.hashPrevBlock))->nHeight} + 1)};
             while (CheckProofOfWork(
                 block,
                 Assert(m_node.chainman)->GetParams().GetConsensus(),
-                m_pow_hash_context)) {
+                m_pow_hash_context,
+                height)) {
                 block.nNonce++;
             }
 
@@ -851,15 +859,18 @@ BOOST_AUTO_TEST_CASE(CreateNewBlock_validity)
         }
 
         // The inherited nonce is only a deterministic starting point. Search
-        // forward until this exact Mercatura header satisfies MercaHash-v1.
+        // forward until this header satisfies its height-selected MercaHash.
+        const int64_t height{WITH_LOCK(cs_main, return int64_t{Assert(m_node.chainman->m_blockman.LookupBlockIndex(block.hashPrevBlock))->nHeight} + 1)};
         while (!CheckProofOfWork(
             block,
             Assert(m_node.chainman)->GetParams().GetConsensus(),
-            m_pow_hash_context)) {
+            m_pow_hash_context,
+            height)) {
             ++block.nNonce;
         }
 
         std::shared_ptr<const CBlock> shared_pblock = std::make_shared<const CBlock>(block);
+        SetMockTime(block.Time());
         // Alternate calls between Chainman's ProcessNewBlock and submitSolution
         // via the Mining interface. The former is used by net_processing as well
         // as the submitblock RPC.
@@ -888,14 +899,26 @@ BOOST_AUTO_TEST_CASE(CreateNewBlock_validity)
 
     TestBasicMining(scriptPubKey, txFirst, baseheight);
 
-    SetMockTime(0);
+    SetMockTime(Params().GenesisBlock().Time() + std::chrono::hours{24});
 
-    TestPackageSelection(scriptPubKey, txFirst);
+    {
+        // waitNext polls fees on clock ticks. Advance the process-local test
+        // clock with steady time instead of freezing it before the launch.
+        const auto start = Params().GenesisBlock().Time() + std::chrono::hours{24};
+        const auto steady_start = std::chrono::steady_clock::now();
+        std::jthread clock([&](std::stop_token stop) {
+            while (!stop.stop_requested()) {
+                SetMockTime(start + std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - steady_start));
+                std::this_thread::sleep_for(std::chrono::milliseconds{10});
+            }
+        });
+        TestPackageSelection(scriptPubKey, txFirst);
+    }
 
     ShiftActiveTipHeightForTest(
         *Assert(m_node.chainman->ActiveChain().Tip()),
         -1);
-    SetMockTime(0);
+    SetMockTime(Params().GenesisBlock().Time() + std::chrono::hours{24});
 
     TestPrioritisedMining(scriptPubKey, txFirst);
 }

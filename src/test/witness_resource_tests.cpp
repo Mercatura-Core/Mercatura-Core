@@ -356,7 +356,7 @@ BOOST_AUTO_TEST_SUITE_END()
 
 namespace {
 struct WitnessChainSetup : TestingSetup {
-    WitnessChainSetup() : TestingSetup{ChainType::MAIN} {}
+    WitnessChainSetup() : TestingSetup{ChainType::MAIN, {.extra_args = {"-mocktime=1796101200"}, .simulate_pow = true}} {}
 };
 } // namespace
 
@@ -386,7 +386,8 @@ BOOST_AUTO_TEST_CASE(mainnet_connection_templates_disk_and_reindex)
     };
     auto solve = [&](CBlock& block) {
         unsigned int attempts{0};
-        while (!CheckProofOfWork(block, chainman.GetConsensus(), pow_context) && ++attempts < 10000) ++block.nNonce;
+        const int64_t height{WITH_LOCK(cs_main, return int64_t{Assert(chainman.m_blockman.LookupBlockIndex(block.hashPrevBlock))->nHeight} + 1)};
+        while (!CheckProofOfWork(block, chainman.GetConsensus(), pow_context, height) && ++attempts < 10000) ++block.nNonce;
         BOOST_REQUIRE(attempts < 10000);
     };
     CTransactionRef first_coinbase;
@@ -613,7 +614,7 @@ BOOST_AUTO_TEST_SUITE_END()
 
 namespace {
 struct WitnessNetSetup : TestingSetup {
-    WitnessNetSetup() : TestingSetup{ChainType::MAIN} {}
+    WitnessNetSetup() : TestingSetup{ChainType::MAIN, {.extra_args = {"-mocktime=1796101200"}, .simulate_pow = true}} {}
 };
 } // namespace
 
@@ -671,7 +672,7 @@ BOOST_AUTO_TEST_CASE(ordinary_block_ingestion)
     node::RegenerateCommitments(valid, *m_node.chainman);
     PoWHashContext context;
     unsigned attempts{0};
-    while (!CheckProofOfWork(valid, Params().GetConsensus(), context) && ++attempts < 10000) ++valid.nNonce;
+    while (!CheckProofOfWork(valid, Params().GetConsensus(), context, 1) && ++attempts < 10000) ++valid.nNonce;
     BOOST_REQUIRE(attempts < 10000);
     send_block(valid);
     BOOST_CHECK_EQUAL(m_node.chainman->ActiveChain().Height(), 1);
