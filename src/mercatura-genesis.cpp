@@ -13,6 +13,7 @@
 #include <streams.h>
 #include <uint256.h>
 #include <util/strencodings.h>
+#include <util/translation.h>
 
 #include <charconv>
 #include <chrono>
@@ -25,6 +26,8 @@
 #include <string>
 #include <string_view>
 #include <vector>
+
+const TranslateFn G_TRANSLATION_FUN{nullptr};
 
 namespace {
 
