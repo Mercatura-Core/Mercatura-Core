@@ -2663,7 +2663,7 @@ BOOST_FIXTURE_TEST_CASE(mercatura_pq_live_destination_derivation, BasicTestingSe
 }
 
 
-BOOST_FIXTURE_TEST_CASE(mercatura_pq_seed_restore_sequence_and_spendability, BasicTestingSetup)
+BOOST_FIXTURE_TEST_CASE(mercatura_pq_seed_restore_sequence_and_spendability, TestingSetup)
 {
     CKeyingMaterial master_seed(
         MERCATURA_PQ_WALLET_MASTER_SEED_SIZE);
