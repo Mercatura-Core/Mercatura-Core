@@ -204,6 +204,29 @@ BOOST_AUTO_TEST_CASE(network_defaults_and_v2_genesis_are_explicit)
     const auto transition{CreateChainParams(args, ChainType::REGTEST)};
     BOOST_CHECK(transition->GenesisBlock().GetHash() == historical->GenesisBlock().GetHash());
 }
+BOOST_AUTO_TEST_CASE(genesis_proof_remains_real_during_simulated_history)
+{
+    ArgsManager args;
+    args.ForceSetArg("-mercahashv2height", "0");
+    const auto chain = CreateChainParams(args, ChainType::REGTEST);
+    struct Restore {
+        bool previous;
+        ~Restore() { g_enable_dynamic_fuzz_determinism = previous; }
+    } restore{g_enable_dynamic_fuzz_determinism.exchange(true)};
+    BOOST_CHECK_EQUAL(EnableFuzzDeterminism(), G_ABORT_ON_FAILED_ASSUME);
+    // This independently mined fixture's identity fails the synthetic top-bit
+    // rule, so initialization/reindex must use its actual V2 proof instead.
+    BOOST_CHECK(chain->GenesisBlock().GetHash().data()[31] & 0x80);
+    PoWHashContext context;
+    BOOST_CHECK(CheckProofOfWork(chain->GenesisBlock(), chain->GetConsensus(), context, 0));
+    BOOST_CHECK_EQUAL(context.HashesComputed(), 1U);
+    BOOST_CHECK_EQUAL(context.ScratchpadSize(), mercahash::V2_SCRATCHPAD_BYTES);
+    auto invalid = chain->GenesisBlock();
+    invalid.nBits = 0;
+    BOOST_CHECK(!CheckProofOfWork(invalid, chain->GetConsensus(), context, 0));
+    BOOST_CHECK_EQUAL(context.HashesComputed(), 2U);
+}
+
 BOOST_AUTO_TEST_CASE(harder_regtest_fixture_and_public_override_rejection)
 {
     ArgsManager args;

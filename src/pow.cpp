@@ -309,7 +309,9 @@ bool CheckProofOfWork(const CBlockHeader& header, const Consensus::Params& param
     // An unverified peer height or an active-tip height is never a substitute.
     if ((!candidate_height && params.nMercaHashV2Height) || (candidate_height && (*candidate_height < 0 || *candidate_height > std::numeric_limits<int>::max())) ||
         (params.nMercaHashV2Height && *params.nMercaHashV2Height < 0)) return false;
-    if (EnableFuzzDeterminism()) {
+    // Genesis fixtures are independently mined and must also connect/reindex
+    // with their real proof in tests whose later blocks use simulated PoW.
+    if (EnableFuzzDeterminism() && candidate_height != 0) {
         return (header.GetHash().data()[31] & 0x80) == 0;
     }
     const auto version{GetPoWVersion(params, candidate_height.value_or(0))};
