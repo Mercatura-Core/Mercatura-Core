@@ -268,6 +268,7 @@ BOOST_AUTO_TEST_CASE(sparse_large_positions_and_allocation_bounds)
         file.seek(-1, SEEK_END);
         BOOST_CHECK_EQUAL(file.tell(), position + 35);
         BOOST_CHECK(!file.Truncate(std::numeric_limits<uint64_t>::max()));
+        BOOST_REQUIRE_EQUAL(file.fclose(), 0);
     }
     BOOST_REQUIRE(seq.Flush({0, position + 36}, true));
     BOOST_CHECK_EQUAL(fs::file_size(seq.FileName({0, 0})), position + 36);
