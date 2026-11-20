@@ -584,7 +584,8 @@ RPCHelpMan backupwallet()
 {
     return RPCHelpMan{
         "backupwallet",
-        "Safely copies the current wallet file to the specified destination, which can either be a directory or a path with a filename.\n",
+        "Safely copies the current wallet file to the specified destination, which can either be a directory or a path with a filename.\n"
+        "Back up MercaWeave issued ranges after creating addresses and before sharing them. Seed-only recovery does not discover unknown grouped ranges.\n",
                 {
                     {"destination", RPCArg::Type::STR, RPCArg::Optional::NO, "The destination directory or file"},
                 },
@@ -620,6 +621,7 @@ RPCHelpMan restorewallet()
     return RPCHelpMan{
         "restorewallet",
         "Restores and loads a wallet from backup.\n"
+        "An older MercaWeave backup can miss deposits and repeat issued addresses. Reconcile issued ranges before creating grouped addresses; rescan alone cannot discover unknown ranges.\n"
         "\nThe rescan is significantly faster if block filters are available"
         "\n(using startup option \"-blockfilterindex=1\").\n",
         {

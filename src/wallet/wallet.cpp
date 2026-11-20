@@ -606,6 +606,15 @@ std::shared_ptr<CWallet> RestoreWallet(WalletContext& context, const fs::path& b
         }
     }
 
+    if (wallet) {
+        LOCK(wallet->cs_wallet);
+        // A backup made before the first grouped issuance has no group marker,
+        // so warn native PQ wallets as well as those with recorded groups.
+        if (wallet->HasMercaturaPQState()) {
+            warnings.push_back(_("If this wallet has issued MercaWeave addresses, this backup covers only the grouped addresses recorded in it. An older backup can miss deposits and repeat previously issued addresses. Reconcile issued ranges before creating grouped addresses; rescan alone cannot discover unknown ranges."));
+        }
+    }
+
     return wallet;
 }
 
