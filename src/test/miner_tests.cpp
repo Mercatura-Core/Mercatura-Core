@@ -30,6 +30,8 @@
 #include <test/util/common.h>
 #include <test/util/setup_common.h>
 
+#include <atomic>
+#include <chrono>
 #include <memory>
 #include <thread>
 #include <vector>
@@ -906,8 +908,19 @@ BOOST_AUTO_TEST_CASE(CreateNewBlock_validity)
         // clock with steady time instead of freezing it before the launch.
         const auto start = Params().GenesisBlock().Time() + std::chrono::hours{24};
         const auto steady_start = std::chrono::steady_clock::now();
-        std::jthread clock([&](std::stop_token stop) {
-            while (!stop.stop_requested()) {
+        // std::jthread is unavailable in some supported standard libraries.
+        // Own the thread before starting it so exceptions also stop and join it.
+        struct ClockGuard {
+            std::atomic<bool> stop{false};
+            std::thread thread;
+            ~ClockGuard()
+            {
+                stop = true;
+                if (thread.joinable()) thread.join();
+            }
+        } clock;
+        clock.thread = std::thread([&] {
+            while (!clock.stop) {
                 SetMockTime(start + std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - steady_start));
                 std::this_thread::sleep_for(std::chrono::milliseconds{10});
             }
