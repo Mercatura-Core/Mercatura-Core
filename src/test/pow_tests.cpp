@@ -122,7 +122,7 @@ BOOST_AUTO_TEST_CASE(permanent_mainnet_startup_window)
     const auto main = CreateChainParams(*m_node.args, ChainType::MAIN);
     const auto& consensus = main->GetConsensus();
     // Target/timestamp simulation only; no block mining or PoW shortcut.
-    for (const auto [spacing, expected25] : {
+    for (const auto& [spacing, expected25] : {
              std::pair{1, 0x1e555500U},
              std::pair{150, 0x1f00ffffU},
              std::pair{1000, 0x1f02fffdU}}) {
