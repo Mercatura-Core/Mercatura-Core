@@ -3,6 +3,7 @@
 
 #include <mining/cpu_miner.h>
 #include <univalue.h>
+#include <util/translation.h>
 
 #include <algorithm>
 #include <charconv>
@@ -18,6 +19,9 @@
 #ifndef WIN32
 #include <sys/resource.h>
 #endif
+
+// Like the other command-line executables, use untranslated messages.
+const TranslateFn G_TRANSLATION_FUN{nullptr};
 
 namespace {
 std::optional<uint64_t> CurrentRss()
