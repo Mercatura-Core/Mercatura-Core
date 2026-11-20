@@ -86,7 +86,7 @@ artifacts for that release cycle. Testnet MCA has no monetary value.
 ## Documentation and security
 
 The [documentation index](doc/README.md) distinguishes current Mercatura guidance
-from upstream and historical material. See [CONTRIBUTING.md](CONTRIBUTING.md),
+from upstream and historical material. See the [developer notes](doc/developer-notes.md),
 [SECURITY.md](SECURITY.md) and [COPYING](COPYING). Mercatura retains upstream
 copyright/provenance; inherited Bitcoin ownership and release instructions do
 not override Mercatura's native PQ rules.
