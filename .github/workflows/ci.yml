@@ -157,7 +157,8 @@ jobs:
             -DWITH_ZMQ=OFF \
             -DENABLE_IPC=OFF \
             -DENABLE_WALLET=ON \
-            -DBUILD_TESTS=ON
+            -DBUILD_TESTS=ON \
+            -DENABLE_ASSUME_ABORT=ON
 
       - name: Build
         run: |
@@ -197,6 +198,7 @@ jobs:
             -DVCPKG_MANIFEST_NO_DEFAULT_FEATURES=ON `
             '-DVCPKG_MANIFEST_FEATURES=wallet;tests' `
             -DBUILD_GUI=OFF `
+            -DENABLE_ASSUME_ABORT=ON `
             -DWITH_ZMQ=OFF `
             -DENABLE_IPC=OFF
 

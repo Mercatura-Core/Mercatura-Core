@@ -112,6 +112,7 @@ option(BUILD_GUI "Build bitcoin-qt executable." OFF)
 option(BUILD_CLI "Build bitcoin-cli executable." ON)
 
 option(BUILD_TESTS "Build test_bitcoin and other unit test executables." ON)
+option(ENABLE_ASSUME_ABORT "Abort on failed Assume checks in all build configurations." OFF)
 option(BUILD_TX "Build bitcoin-tx executable." ${BUILD_TESTS})
 option(BUILD_UTIL "Build bitcoin-util executable." ${BUILD_TESTS})
 
@@ -258,6 +259,9 @@ target_compile_definitions(core_interface_debug INTERFACE
   RPC_DOC_CHECK
   ABORT_ON_FAILED_ASSUME
 )
+if(ENABLE_ASSUME_ABORT)
+  target_compile_definitions(core_interface INTERFACE ABORT_ON_FAILED_ASSUME)
+endif()
 
 if(WIN32)
   #[=[
