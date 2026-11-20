@@ -24,6 +24,7 @@ function(add_windows_deploy_target)
     if(NOT MAKENSIS_EXECUTABLE)
       add_custom_target(deploy
         COMMAND ${CMAKE_COMMAND} -E echo "Error: NSIS not found"
+        COMMAND ${CMAKE_COMMAND} -E false
       )
       return()
     endif()
@@ -96,6 +97,7 @@ function(add_macos_deploy_target)
       if(NOT ZIP_EXECUTABLE)
         add_custom_target(deploy
           COMMAND ${CMAKE_COMMAND} -E echo "Error: ZIP not found"
+          COMMAND ${CMAKE_COMMAND} -E false
         )
       else()
         add_custom_command(
