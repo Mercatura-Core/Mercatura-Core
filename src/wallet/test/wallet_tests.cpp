@@ -4300,7 +4300,7 @@ BOOST_FIXTURE_TEST_CASE(mercatura_pq_wallet_multi_input_signing, BasicTestingSet
 
 
 
-BOOST_FIXTURE_TEST_CASE(mercatura_pq_wallet_multi_input_atomic_failure, BasicTestingSetup)
+BOOST_FIXTURE_TEST_CASE(mercatura_pq_wallet_multi_input_atomic_failure, TestingSetup)
 {
     CWallet wallet{
         m_node.chain.get(),
