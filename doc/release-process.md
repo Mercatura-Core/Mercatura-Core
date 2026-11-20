@@ -1,330 +1,89 @@
-Release Process
-====================
-
-## Branch updates
-
-### Before every release candidate
-
-* Update release candidate version in `CMakeLists.txt` (`CLIENT_VERSION_RC`).
-* Update manpages (after rebuilding the binaries), see [gen-manpages.py](/contrib/devtools/README.md#gen-manpagespy).
-* Update mercatura.conf and commit changes if they exist, see [gen-mercatura-conf.sh](/contrib/devtools/README.md#gen-mercatura-confsh).
-
-### Before every major and minor release
-
-* Update [bips.md](bips.md) to account for changes since the last release.
-* Update version in `CMakeLists.txt` (don't forget to set `CLIENT_VERSION_RC` to `0`).
-* Update manpages (see previous section)
-* Write release notes (see "Write the release notes" below) in doc/release-notes.md. If necessary,
-  archive the previous release notes as doc/release-notes/release-notes-${VERSION}.md.
-
-### Before every major release
-
-* On both the master branch and the new release branch:
-  - update `CLIENT_VERSION_MAJOR` in [`CMakeLists.txt`](../CMakeLists.txt)
-* On the new release branch in [`CMakeLists.txt`](../CMakeLists.txt)(see [this commit](https://github.com/bitcoin/bitcoin/commit/742f7dd)):
-  - set `CLIENT_VERSION_MINOR` to `0`
-  - set `CLIENT_VERSION_BUILD` to `0`
-  - set `CLIENT_VERSION_IS_RELEASE` to `true`
-
-#### Before branch-off
-
-* Update translations see [translation_process.md](/doc/translation_process.md#synchronising-translations).
-* Update hardcoded [seeds](/contrib/seeds/README.md), see [this pull request](https://github.com/bitcoin/bitcoin/pull/27488) for an example.
-* Update embedded asmap data at `/src/node/data/ip_asn.dat`, see [asmap data documentation](./asmap-data.md).
-* Update the following variables in [`src/kernel/chainparams.cpp`](/src/kernel/chainparams.cpp) for mainnet, testnet, and signet:
-  - `m_assumed_blockchain_size` and `m_assumed_chain_state_size` with the current size plus some overhead (see
-    [this](#how-to-calculate-assumed-blockchain-and-chain-state-size) for information on how to calculate them).
-  - The following updates should be reviewed with `reindex-chainstate` and `assumevalid=0` to catch any defect
-    that causes rejection of blocks in the past history.
-  - `chainTxData` with statistics about the transaction count and rate. Use the output of the `getchaintxstats` RPC with an
-    `nBlocks` of 4096 (28 days) and a `bestblockhash` of RPC `getbestblockhash`; see
-    [this pull request](https://github.com/bitcoin/bitcoin/pull/28591) for an example. Reviewers can verify the results by running
-    `getchaintxstats <window_block_count> <window_final_block_hash>` with the `window_block_count` and `window_final_block_hash` from your output.
-  - `defaultAssumeValid` with the output of RPC `getblockhash` using the `height` of `window_final_block_height` above
-    (and update the block height comment with that height), taking into account the following:
-    - On mainnet, the selected value must not be orphaned, so it may be useful to set the height two blocks back from the tip.
-    - Testnet should be set with a height some tens of thousands back from the tip, due to reorgs there.
-  - `nMinimumChainWork` with the "chainwork" value of RPC `getblockheader` using the same height as that selected for the previous step.
-  - `m_assumeutxo_data` array should be appended to with the values returned by calling `bitcoin-cli -rpcclienttimeout=0 -named dumptxoutset utxo.dat rollback=<height or hash>`
-    The same height considerations for `defaultAssumeValid` apply.
-* Consider updating the headers synchronization tuning parameters to account for the chainparams updates.
-  The optimal values change very slowly, so this isn't strictly necessary every release, but doing so doesn't hurt.
-  - Update configuration variables in [`contrib/devtools/headerssync-params.py`](/contrib/devtools/headerssync-params.py):
-    - Set `TIME` to the software's expected supported lifetime -- after this time, its ability to defend against a high bandwidth timewarp attacker will begin to degrade.
-    - Set `MINCHAINWORK_HEADERS` to the height used for the `nMinimumChainWork` calculation above.
-    - Check that the other variables still look reasonable.
-  - Run the script. It works fine in CPython, but PyPy is much faster (seconds instead of minutes): `pypy3 contrib/devtools/headerssync-params.py`.
-  - Paste the output defining the header `commitment_period` and `redownload_buffer_size` into the mainnet section of [`src/kernel/chainparams.cpp`](/src/kernel/chainparams.cpp).
-- Clear the release notes and move them to the wiki (see "Write the release notes" below).
-- Translations on Transifex:
-    - Pull translations from Transifex into the master branch.
-    - Create [a new resource](https://app.transifex.com/bitcoin/bitcoin/content/) named after the major version with the slug `qt-translation-<RRR>x`, where `RRR` is the major branch number padded with zeros. Use `src/qt/locale/bitcoin_en.xlf` to create it.
-    - In the project workflow settings, ensure that [Translation Memory Fill-up](https://help.transifex.com/en/articles/6224817-setting-up-translation-memory-fill-up) is enabled and that [Translation Memory Context Matching](https://help.transifex.com/en/articles/6224753-translation-memory-with-context) is disabled.
-    - Update the Transifex slug in [`.tx/config`](/.tx/config) to the slug of the resource created in the first step. This identifies which resource the translations will be synchronized from.
-    - Make an announcement that translators can start translating for the new version. You can use one of the [previous announcements](https://app.transifex.com/bitcoin/communication/) as a template.
-    - Change the auto-update URL for the resource to `master`, e.g. `https://raw.githubusercontent.com/bitcoin/bitcoin/master/src/qt/locale/bitcoin_en.xlf`. (Do this only after the previous steps, to prevent an auto-update from interfering.)
-
-#### After branch-off (on the major release branch)
-
-- Update the versions.
-- Create the draft, named "*version* Release Notes Draft", as a [collaborative wiki](https://github.com/bitcoin-core/bitcoin-devwiki/wiki/_new).
-- Clear the release notes: `cp doc/release-notes-empty-template.md doc/release-notes.md`
-- Create a pinned meta-issue for testing the release candidate (see [this issue](https://github.com/bitcoin/bitcoin/issues/27621) for an example) and provide a link to it in the release announcements where useful.
-- Translations on Transifex
-    - Change the auto-update URL for the new major version's resource away from `master` and to the branch, e.g. `https://raw.githubusercontent.com/bitcoin/bitcoin/<branch>/src/qt/locale/bitcoin_en.xlf`. Do not forget this or it will keep tracking the translations on master instead, drifting away from the specific major release.
-- Prune inputs from the qa-assets repo (See [pruning
-  inputs](https://github.com/bitcoin-core/qa-assets#pruning-inputs)).
-
-#### Before final release
-
-- Merge the release notes from [the wiki](https://github.com/bitcoin-core/bitcoin-devwiki/wiki/) into the branch.
-- Ensure the "Needs release note" label is removed from all relevant pull
-  requests and issues:
-  https://github.com/bitcoin/bitcoin/issues?q=label%3A%22Needs+release+note%22
-
-#### Tagging a release (candidate)
-
-To tag the version (or release candidate) in git, use the `make-tag.py` script from [bitcoin-maintainer-tools](https://github.com/bitcoin-core/bitcoin-maintainer-tools). From the root of the repository run:
-
-    ../bitcoin-maintainer-tools/make-tag.py v(new version, e.g. 25.0)
-
-This will perform a few last-minute consistency checks in the build system files, and if they pass, create a signed tag.
-
-## Building
-
-### First time / New builders
-
-Install Guix using one of the installation methods detailed in
-[contrib/guix/INSTALL.md](/contrib/guix/INSTALL.md).
-
-Check out the source code in the following directory hierarchy.
-
-    cd /path/to/your/toplevel/build
-    git clone https://github.com/bitcoin-core/guix.sigs.git
-    git clone https://github.com/bitcoin-core/bitcoin-detached-sigs.git
-    git clone https://github.com/bitcoin/bitcoin.git
-
-### Write the release notes
-
-Open a draft of the release notes for collaborative editing at https://github.com/bitcoin-core/bitcoin-devwiki/wiki.
-
-For the period during which the notes are being edited on the wiki, the version on the branch should be wiped and replaced with a link to the wiki which should be used for all announcements until `-final`.
-
-Generate list of authors:
-
-    git log --format='- %aN' v(current version, e.g. 25.0)..v(new version, e.g. 25.1) | grep -v 'merge-script' | sort -fiu
-
-### Setup and perform Guix builds
-
-Checkout the Bitcoin Core version you'd like to build:
-
-```sh
-pushd ./bitcoin
-SIGNER='(your builder key, ie bluematt, sipa, etc)'
-VERSION='(new version without v-prefix, e.g. 25.0)'
-git fetch origin "v${VERSION}"
-git checkout "v${VERSION}"
-popd
-```
-
-Ensure your guix.sigs are up-to-date if you wish to `guix-verify` your builds
-against other `guix-attest` signatures.
-
-```sh
-git -C ./guix.sigs pull
-```
-
-### Create the macOS SDK tarball (first time, or when SDK version changes)
-
-Create the macOS SDK tarball, see the [macdeploy
-instructions](/contrib/macdeploy/README.md#sdk-extraction) for
-details.
-
-### Build and attest to build outputs
-
-Follow the relevant Guix README.md sections:
-- [Building](/contrib/guix/README.md#building)
-- [Attesting to build outputs](/contrib/guix/README.md#attesting-to-build-outputs)
-
-### Verify other builders' signatures to your own (optional)
-
-- [Verifying build output attestations](/contrib/guix/README.md#verifying-build-output-attestations)
-
-### Commit your non codesigned signature to guix.sigs
-
-```sh
-pushd ./guix.sigs
-git add "${VERSION}/${SIGNER}"/noncodesigned.SHA256SUMS{,.asc}
-git commit -m "Add attestations by ${SIGNER} for ${VERSION} non-codesigned"
-popd
-```
-
-Then open a Pull Request to the [guix.sigs repository](https://github.com/bitcoin-core/guix.sigs).
-
-## Codesigning
-
-### macOS codesigner only: Create detached macOS signatures (assuming [signapple](https://github.com/achow101/signapple/) is installed and up to date with master branch)
-
-In the `guix-build-${VERSION}/output/x86_64-apple-darwin` and `guix-build-${VERSION}/output/arm64-apple-darwin` directories:
-
-    tar xf bitcoin-${VERSION}-${ARCH}-apple-darwin-codesigning.tar.gz
-    ./detached-sig-create.sh /path/to/codesign.p12 /path/to/AuthKey_foo.p8 uuid
-    Enter the keychain password and authorize the signature
-    signature-osx.tar.gz will be created
-
-### Windows codesigner only: Create detached Windows signatures
-
-In the `guix-build-${VERSION}/output/x86_64-w64-mingw32` directory:
-
-    tar xf bitcoin-${VERSION}-win64-codesigning.tar.gz
-    ./detached-sig-create.sh /path/to/codesign.key
-    Enter the passphrase for the key when prompted
-    signature-win.tar.gz will be created
-
-### Windows and macOS codesigners only: test code signatures
-It is advised to test that the code signature attaches properly prior to tagging by performing the `guix-codesign` step.
-However if this is done, once the release has been tagged in the bitcoin-detached-sigs repo, the `guix-codesign` step must be performed again in order for the guix attestation to be valid when compared against the attestations of non-codesigner builds. The directories created by `guix-codesign` will need to be cleared prior to running `guix-codesign` again.
-
-### Windows and macOS codesigners only: Commit the detached codesign payloads
-
-```sh
-pushd ./bitcoin-detached-sigs
-# checkout or create the appropriate branch for this release series
-git checkout --orphan <branch>
-# if you are the macOS codesigner
-rm -rf osx
-tar xf signature-osx.tar.gz
-# if you are the windows codesigner
-rm -rf win
-tar xf signature-win.tar.gz
-git add -A
-git commit -m "<version>: {osx,win} signature for {rc,final}"
-git tag -s "v${VERSION}" HEAD
-git push the current branch and new tag
-popd
-```
-
-### Non-codesigners: wait for Windows and macOS detached signatures
-
-- Once the Windows and macOS builds each have 3 matching signatures, they will be signed with their respective release keys.
-- Detached signatures will then be committed to the [bitcoin-detached-sigs](https://github.com/bitcoin-core/bitcoin-detached-sigs) repository, which can be combined with the unsigned apps to create signed binaries.
-
-### Create the codesigned build outputs
-
-- [Codesigning build outputs](/contrib/guix/README.md#codesigning-build-outputs)
-
-### Verify other builders' signatures to your own (optional)
-
-- [Verifying build output attestations](/contrib/guix/README.md#verifying-build-output-attestations)
-
-### Commit your codesigned signature to guix.sigs (for the signed macOS/Windows binaries)
-
-```sh
-pushd ./guix.sigs
-git add "${VERSION}/${SIGNER}"/all.SHA256SUMS{,.asc}
-git commit -m "Add attestations by ${SIGNER} for ${VERSION} codesigned"
-popd
-```
-
-Then open a Pull Request to the [guix.sigs repository](https://github.com/bitcoin-core/guix.sigs).
-
-## After 6 or more people have guix-built and their results match
-
-After verifying signatures, combine the `all.SHA256SUMS.asc` file from all signers into `SHA256SUMS.asc`:
-
-```bash
-cat "$VERSION"/*/all.SHA256SUMS.asc > SHA256SUMS.asc
-```
-
-
-- Upload to the bitcoincore.org server:
-    1. The contents of each `./bitcoin/guix-build-${VERSION}/output/${HOST}/` directory.
-
-       Guix will output all of the results into host subdirectories, but the SHA256SUMS
-       file does not include these subdirectories. In order for downloads via torrent
-       to verify without directory structure modification, all of the uploaded files
-       need to be in the same directory as the SHA256SUMS file.
-
-       Wait until all of these files have finished uploading before uploading the SHA256SUMS(.asc) files.
-
-    2. The `SHA256SUMS` file
-
-    3. The `SHA256SUMS.asc` combined signature file you just created.
-
-- After uploading release candidate binaries, notify the bitcoin-core-dev mailing list and
-  bitcoin-dev group that a release candidate is available for testing. Include a link to the release
-  notes draft.
-
-- The server will automatically create an OpenTimestamps file and torrent of the directory.
-
-- Optionally help seed this torrent. To get the `magnet:` URI use:
-
-  ```sh
-  transmission-show -m <torrent file>
-  ```
-
-  Insert the magnet URI into the announcement sent to mailing lists. This permits
-  people without access to `bitcoincore.org` to download the binary distribution.
-  Also put it into the `optional_magnetlink:` slot in the YAML file for
-  bitcoincore.org.
-
-- Archive the release notes for the new version to `doc/release-notes/release-notes-${VERSION}.md`
-  (branch `master` and branch of the release).
-
-- Update the bitcoincore.org website
-
-  - blog post
-
-  - maintained versions [table](https://github.com/bitcoin-core/bitcoincore.org/commits/master/_includes/posts/maintenance-table.md)
-
-  - RPC documentation update
-
-      - See https://github.com/bitcoin-core/bitcoincore.org/blob/master/contrib/doc-gen/
-
-
-- Update repositories
-
-  - Delete post-EOL [release branches](https://github.com/bitcoin/bitcoin/branches/all) and create a tag `v${branch_name}-final`.
-
-  - Delete ["Needs backport" labels](https://github.com/bitcoin/bitcoin/labels?q=backport) for non-existing branches.
-
-  - Update packaging repo
-
-      - Push the flatpak to flathub, e.g. https://github.com/flathub/org.bitcoincore.bitcoin-qt/pull/2
-
-      - Push the snap, see https://github.com/bitcoin-core/packaging/blob/main/snap/local/build.md
-
-  - Create a [new GitHub release](https://github.com/bitcoin/bitcoin/releases/new) with a link to the archived release notes
-
-- Announce the release:
-
-  - bitcoin-dev and bitcoin-core-dev mailing list
-
-  - Bitcoin Core announcements list https://bitcoincore.org/en/list/announcements/join/
-
-  - Bitcoin Core Twitter https://twitter.com/bitcoincoreorg
-
-  - Celebrate
-
-### Additional information
-
-#### <a name="how-to-calculate-assumed-blockchain-and-chain-state-size"></a>How to calculate `m_assumed_blockchain_size` and `m_assumed_chain_state_size`
-
-Both variables are used as a guideline for how much space the user needs on their drive in total, not just strictly for the blockchain.
-Note that all values should be taken from a **fully synced** node and have an overhead of 5-10% added on top of its base value.
-
-To calculate `m_assumed_blockchain_size`, take the size in GiB of these directories:
-- For `mainnet` -> the data directory, excluding the `/testnet3`, `/testnet4`, `/signet`, and `/regtest` directories and any overly large files, e.g. a huge `debug.log`
-- For `testnet` -> `/testnet3`
-- For `testnet4` -> `/testnet4`
-- For `signet` -> `/signet`
-
-To calculate `m_assumed_chain_state_size`, take the size in GiB of these directories:
-- For `mainnet` -> `/chainstate`
-- For `testnet` -> `/testnet3/chainstate`
-- For `testnet4` -> `/testnet4/chainstate`
-- For `signet` -> `/signet/chainstate`
-
-Notes:
-- When taking the size for `m_assumed_blockchain_size`, there's no need to exclude the `/chainstate` directory since it's a guideline value and an overhead will be added anyway.
-- The expected overhead for growth may change over time. Consider whether the percentage needs to be changed in response; if so, update it here in this section.
+# Mercatura v1.0.0 release qualification
+
+This is the current Mercatura procedure. The [upstream process](release-process-upstream.md)
+is retained as historical tooling guidance, not authority to update Mercatura
+consensus or publish through Bitcoin infrastructure.
+
+## Source and configuration
+
+Qualify one exact committed revision on every platform. Preserve the permanent
+[mainnet identity](mainnet-v1.0.0.md), monetary rules, public-testnet history and
+network separation. Record source and toolchain hashes, configuration, commands,
+logs and artifact checksums. Local preparation does not authorize publication,
+a tag, remote CI or deployment; those steps need the owner's separate approval.
+
+Use `cmake --preset mainnet-qualification` for the common GUI/wallet/test options.
+It selects Release, `MERCATURA_PUBLIC_TESTNET_RELEASE=OFF` and
+`ENABLE_ASSUME_ABORT=ON` for assertion-enabled test qualification. Supply each host's
+normal dependency paths/toolchain. A stale build cache with the testnet-only
+option enabled must not be reused as a mainnet package. PQ transport remains
+mandatory on mainnet; the deprecated testnet enforcement option does not relax it.
+
+Mercatura's public application version is `MERCATURA_VERSION`/`1.0.0` in CLI,
+P2P subversion, RPC `getnetworkinfo.version` (10000), Windows resources, installer
+and macOS plist. The upstream `CLIENT_VERSION`/CMake project version remains an
+internal compatibility/database value; do not lower it to 1.0.0 or rewrite wallet
+versioning. Protocol version and wallet database version are separate identities.
+
+The assumption-abort option enables the existing assertion-gated dynamic test
+determinism used by long synthetic mainnet unit histories. Ordinary node processes
+never enable the dynamic flag and still verify real PoW. Real genesis vectors and
+all functional signing remain real. Normal release builds default this option OFF;
+final release-artifact qualification is separate from the assertion-enabled test
+build. Release/RelWithDebInfo unit CI explicitly enables it without changing
+difficulty, authorization, test selection or timeouts.
+
+## Coordinated platform gates
+
+- Linux x86_64: build daemon, CLI, Qt, wallet utilities and relevant tests. Install
+  into a disposable prefix and check the executable/manpage names and versions.
+  Use portable release flags; do not add host-only CPU tuning to general binaries.
+- Windows x86_64: use the supported MSVC/vcpkg preset or the UCRT MinGW depends
+  cross build. Apply the same mainnet options explicitly. Validate version resources,
+  NSIS prerequisites, shortcut/URI arguments and DLL deployment on an actual Windows
+  host. Cross-compilation alone does not prove native wallet/Qt behavior.
+- macOS ARM64 and Intel: use the appropriate native or depends/Xcode SDK toolchain.
+  Build Qt and deployment targets, check architecture and minimum macOS version
+  against the plist, and inspect bundled libraries on the target host. Native ARM64
+  headless CI does not certify Intel or either GUI package. SDK availability/licensing,
+  code signing and notarization are separate owner-controlled gates.
+
+CUDA/OpenCL are optional build/device paths. A CPU qualification does not certify
+GPU execution; this phase must not start GPU mining. Document which backend each
+candidate contains. Existing signed/public testnet packages and the pinned historical
+macOS testnet workflow are not v1.0.0 mainnet build recipes.
+
+## Validation and packaging
+
+Run focused checks after each change, then obtain authorization for the final
+private CI matrix on the exact final revision. Require Linux, Windows and macOS
+build/test results, wallet backup/restore, v2/v3 signing and PQ transport. Keep
+negative tests intact. Investigate cache, resource, toolchain and repository settings
+before treating a CI exit code as a production defect.
+
+The default witness-ingress functional deliberately mines three real mainnet
+children. At the permanent starting difficulty this is expensive and stochastic;
+it was not run during Phases 3–5. Plan that gate explicitly before final CI. Do not
+silently skip it, weaken difficulty, or claim regtest coverage is its execution.
+Current shared-path unit coverage and independent genesis checks are separate evidence.
+
+Generate current manpages from the matching rebuilt binaries. Use a disposable
+configuration/datadir for help/version probes. Check `mercaturad`, `mercatura-cli`
+and `mercatura-qt` pages rather than shipping inherited Bitcoin pages under those
+names. Legacy utility target names do not imply Bitcoin network defaults.
+
+Prepare source archives from the committed tree with `git archive`, not a filesystem
+copy that captures wallets, untracked release artifacts or local configuration.
+Use an explicit version/source revision when staging an untagged candidate; Guix
+supports `FORCE_VERSION` and `DISTNAME`. Keep artifacts private and unsigned unless
+signing/publication is separately authorized. Never reuse old testnet checksums
+or claims of official release status for a new build.
+
+## Launch handoff
+
+Record the genesis ID, complete configuration, verified backups, explicit bootstrap
+peers and clock policy in the runbook. The December 1 genesis timestamp is not a launch
+lock and has prelaunch restart restrictions. Apply the
+[known-range recovery procedure](mercaweave-backup-recovery.md) before issuing
+custodial deposit addresses. Final CI, platform packaging and owner approval must
+precede any release tag, public installer, announcement or network deployment.

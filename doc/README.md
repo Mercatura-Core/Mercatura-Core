@@ -7,9 +7,10 @@ Mercatura is a proof-of-work cryptocurrency derived from Bitcoin Core and
 adapted around Mercatura-specific consensus, mining, monetary, scaling, and
 post-quantum authorization rules.
 
-Mercatura is currently in pre-release development. Official release binaries
-and finalized public-network launch parameters will be published after the
-required validation and release process is complete.
+The v1.0.0 source contains the permanent mainnet identity and height-zero V2/
+MercaWeave activations. Final private CI and publication are separate release
+gates. See [mainnet parameters](mainnet-v1.0.0.md) and the
+[current release procedure](release-process.md).
 
 ## Running
 
@@ -44,11 +45,13 @@ documentation review.
 
 ## Wallet and Transactions
 
+- [MercaWeave Backup and Recovery Safety](mercaweave-backup-recovery.md)
 - [Mercatura Wallet Management](managing-wallets.md)
 - [Output Descriptors in Mercatura Core](descriptors.md)
 - [Partially Signed Transactions in Mercatura Core](psbt.md)
 
-Normal Mercatura ownership uses native witness-v2 ML-DSA-65 authorization.
+Normal Mercatura ownership defaults to witness-v2 ML-DSA-65. Optional MercaWeave
+witness-v3 ownership is active from mainnet genesis.
 
 Classical Bitcoin ECDSA/Schnorr ownership documentation should not be assumed
 to apply to Mercatura.
@@ -71,7 +74,7 @@ documentation take precedence wherever the projects differ.
 
 ## Release Status
 
-See [Mercatura Core Pre-Release Status](release-notes.md).
+See [Mercatura Core v1.0.0 Qualification Notes](release-notes.md).
 
 Historical upstream release notes under `doc/release-notes/` are retained for
 implementation history and are not Mercatura release announcements.

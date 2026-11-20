@@ -1,12 +1,10 @@
 # Mercatura 4 MiB Initial Block Capacity
 
-The Mercatura 4 MiB Initial Block Capacity is the selected mainnet consensus
-specification. Mainnet and regtest use it from genesis; public testnet activates
-it at height 8,000. The implementation is on
-`feature/4mib-initial-block-cap`. Merge, deployment and full release
-qualification are separate milestones; this document does not claim that
-those milestones are complete. Separate consensus and release review remains
-required before mainnet release.
+The 4 MiB initial capacity is installed in local v1.0.0. Mainnet and regtest
+use it from genesis; public testnet preserves its historical activation at
+height 8,000. Final publication and platform qualification are separate gates.
+The qualification records below retain their original development context;
+[current mainnet identity](mainnet-v1.0.0.md) is authoritative for v1.0.0.
 Existing mainnet binaries with the old 1 MiB launch rule are incompatible with
 larger launch-era blocks.
 
@@ -29,7 +27,8 @@ no witness discount. The interval is exactly 1,051,200 block heights.
 
 The last value is the absolute maximum at all later heights. Signet and dormant
 testnet4 retain their original 1 MiB initial capacity, ten doublings and the same
-1 GiB maximum. Genesis blocks and network identities are unchanged.
+1 GiB maximum. The capacity policy itself does not change genesis identities;
+the permanent mainnet genesis was separately finalized for v1.0.0.
 
 ### Public-testnet activation
 

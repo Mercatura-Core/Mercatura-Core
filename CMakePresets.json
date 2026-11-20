@@ -2,6 +2,24 @@
   "version": 3,
   "configurePresets": [
     {
+      "name": "mainnet-qualification",
+      "displayName": "Mercatura v1.0.0 mainnet GUI/wallet qualification",
+      "binaryDir": "${sourceDir}/build-mainnet-qualification",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "MERCATURA_PUBLIC_TESTNET_RELEASE": "OFF",
+        "BUILD_GUI": "ON",
+        "ENABLE_WALLET": "ON",
+        "ENABLE_IPC": "OFF",
+        "WITH_ZMQ": "OFF",
+        "BUILD_TESTS": "ON",
+        "BUILD_GUI_TESTS": "ON",
+        "BUILD_BENCH": "OFF",
+        "BUILD_FUZZ_BINARY": "OFF",
+        "ENABLE_ASSUME_ABORT": "ON"
+      }
+    },
+    {
       "name": "vs2026",
       "displayName": "Build using 'Visual Studio 18 2026' generator and 'x64-windows' triplet",
       "condition": {
@@ -63,7 +81,9 @@
       "name": "dev-mode",
       "displayName": "Developer mode, with all features/dependencies enabled",
       "binaryDir": "${sourceDir}/build_dev_mode",
-      "errors": {"dev": true},
+      "errors": {
+        "dev": true
+      },
       "cacheVariables": {
         "BUILD_BENCH": "ON",
         "BUILD_CLI": "ON",
