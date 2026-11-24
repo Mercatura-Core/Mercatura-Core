@@ -3,15 +3,13 @@
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
-#include <cstdio>
-#include <cstring>
 #include <net_processing.h>
 
 #include <addrman.h>
 #include <arith_uint256.h>
 #include <banman.h>
-#include <blockencodings.h>
 #include <blockchunk.h>
+#include <blockencodings.h>
 #include <blockfilter.h>
 #include <chain.h>
 #include <chainparams.h>
@@ -47,10 +45,10 @@
 #include <policy/fees/block_policy_estimator.h>
 #include <policy/packages.h>
 #include <policy/policy.h>
+#include <pow.h>
 #include <primitives/block.h>
 #include <primitives/transaction.h>
 #include <private_broadcast.h>
-#include <pow.h>
 #include <protocol.h>
 #include <random.h>
 #include <scheduler.h>
@@ -74,6 +72,8 @@
 #include <atomic>
 #include <compare>
 #include <cstddef>
+#include <cstdio>
+#include <cstring>
 #include <deque>
 #include <exception>
 #include <functional>
