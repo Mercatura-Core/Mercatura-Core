@@ -89,6 +89,7 @@ TEST_FRAMEWORK_UNIT_TESTS = 'feature_framework_unit_tests.py'
 # compatibility tests through explicit selection or --extended.
 MERCATURA_SCRIPTS = [
     'mercatura_duplicate_inv.py',
+    'mercatura_walletnotify.py',
     'mercatura_mercaweave_multinode.py',
     'mercatura_mercaweave_custody.py',
     'mercatura_mercaweave_recovery.py',
