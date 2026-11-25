@@ -746,41 +746,55 @@ def run_tests(*, test_list, build_dir, tmpdir, jobs=1, enable_coverage=False, ar
     max_len_name = len(max(test_list, key=len))
     test_count = len(test_list)
     all_passed = True
-    while not job_queue.done():
-        if failfast and not all_passed:
-            break
-        for test_result, testdir, stdout, stderr, skip_reason in job_queue.get_next():
-            test_results.append(test_result)
-            done_str = f"{len(test_results)}/{test_count} - {BOLD[1]}{test_result.name}{BOLD[0]}"
-            if test_result.status == "Passed":
-                logging.debug("%s passed, Duration: %s s" % (done_str, test_result.time))
-            elif test_result.status == "Skipped":
-                logging.debug(f"{done_str} skipped ({skip_reason})")
-            else:
-                all_passed = False
-                print("%s failed, Duration: %s s\n" % (done_str, test_result.time))
-                print(BOLD[1] + 'stdout:\n' + BOLD[0] + stdout + '\n')
-                print(BOLD[1] + 'stderr:\n' + BOLD[0] + stderr + '\n')
-                if combined_logs_len and os.path.isdir(testdir):
-                    # Print the final `combinedlogslen` lines of the combined logs
-                    print('{}Combine the logs and print the last {} lines ...{}'.format(BOLD[1], combined_logs_len, BOLD[0]))
-                    print('\n============')
-                    print('{}Combined log for {}:{}'.format(BOLD[1], testdir, BOLD[0]))
-                    print('============\n')
-                    combined_logs_args = [sys.executable, os.path.join(tests_dir, 'combine_logs.py'), testdir]
-                    if BOLD[0]:
-                        combined_logs_args += ['--color']
-                    combined_logs, _ = subprocess.Popen(combined_logs_args, text=True, stdout=subprocess.PIPE).communicate()
-                    print("\n".join(deque(combined_logs.splitlines(), combined_logs_len)))
 
-                if failfast:
-                    logging.debug("Early exiting after test failure")
-                    break
+    def terminated(signum, _frame):
+        raise SystemExit(128 + signum)
 
-                if "[Errno 28] No space left on device" in stdout:
-                    sys.exit(f"Early exiting after test failure due to insufficient free space in {tmpdir}\n"
-                             f"Test execution data left in {tmpdir}.\n"
-                             f"Additional storage is needed to execute testing.")
+    previous_sigterm = signal.signal(signal.SIGTERM, terminated)
+    try:
+        while not job_queue.done():
+            if failfast and not all_passed:
+                break
+            for test_result, testdir, stdout, stderr, skip_reason in job_queue.get_next():
+                test_results.append(test_result)
+                done_str = f"{len(test_results)}/{test_count} - {BOLD[1]}{test_result.name}{BOLD[0]}"
+                if test_result.status == "Passed":
+                    logging.debug("%s passed, Duration: %s s" % (done_str, test_result.time))
+                elif test_result.status == "Skipped":
+                    logging.debug(f"{done_str} skipped ({skip_reason})")
+                else:
+                    all_passed = False
+                    print("%s failed, Duration: %s s\n" % (done_str, test_result.time))
+                    print(BOLD[1] + 'stdout:\n' + BOLD[0] + stdout + '\n')
+                    print(BOLD[1] + 'stderr:\n' + BOLD[0] + stderr + '\n')
+                    if combined_logs_len and os.path.isdir(testdir):
+                        # Print the final `combinedlogslen` lines of the combined logs
+                        print('{}Combine the logs and print the last {} lines ...{}'.format(BOLD[1], combined_logs_len, BOLD[0]))
+                        print('\n============')
+                        print('{}Combined log for {}:{}'.format(BOLD[1], testdir, BOLD[0]))
+                        print('============\n')
+                        combined_logs_args = [sys.executable, os.path.join(tests_dir, 'combine_logs.py'), testdir]
+                        if BOLD[0]:
+                            combined_logs_args += ['--color']
+                        combined_logs, _ = subprocess.Popen(combined_logs_args, text=True, stdout=subprocess.PIPE).communicate()
+                        print("\n".join(deque(combined_logs.splitlines(), combined_logs_len)))
+
+                    if failfast:
+                        logging.debug("Early exiting after test failure")
+                        break
+
+                    if "[Errno 28] No space left on device" in stdout:
+                        sys.exit(f"Early exiting after test failure due to insufficient free space in {tmpdir}\n"
+                                 f"Test execution data left in {tmpdir}.\n"
+                                 f"Additional storage is needed to execute testing.")
+
+    finally:
+        # Finish owned cleanup even if an outer watchdog sends TERM again.
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        try:
+            job_queue.close()
+        finally:
+            signal.signal(signal.SIGTERM, previous_sigterm)
 
     runtime = int(time.time() - start_time)
     print_results(test_results, max_len_name, runtime)
@@ -800,12 +814,6 @@ def run_tests(*, test_list, build_dir, tmpdir, jobs=1, enable_coverage=False, ar
         os.rmdir(tmpdir)
 
     all_passed = all_passed and coverage_passed
-
-    # Clean up dangling processes if any. This may only happen with --failfast option.
-    # Killing the process group will also terminate the current process but that is
-    # not an issue
-    if not os.getenv("CI_FAILFAST_TEST_LEAVE_DANGLING") and len(job_queue.jobs):
-        os.killpg(os.getpgid(0), signal.SIGKILL)
 
     sys.exit(not all_passed)
 
@@ -858,6 +866,52 @@ class TestHandler:
         self.jobs = {}
         self.use_term_control = use_term_control
 
+    @staticmethod
+    def terminate_processes(processes):
+        """Stop owned sessions, including descendants of finished drivers."""
+        groups = set()
+        for proc in processes:
+            if os.name == "posix":
+                try:
+                    # Python's SIGINT path lets the framework reap its daemons.
+                    os.killpg(proc.pid, signal.SIGINT if proc.poll() is None else signal.SIGTERM)
+                    groups.add(proc.pid)
+                except ProcessLookupError:
+                    pass
+            elif proc.poll() is None:
+                subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                               check=False, timeout=10)
+        deadline = time.monotonic() + 10
+        while groups and time.monotonic() < deadline:
+            for group in list(groups):
+                try:
+                    os.killpg(group, 0)
+                except ProcessLookupError:
+                    groups.remove(group)
+            if groups:
+                time.sleep(.05)
+        for group in groups:
+            try:
+                os.killpg(group, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        for proc in processes:
+            proc.wait()
+
+    def close(self):
+        """Reap owned tests and close their logs without signalling the runner."""
+        tasks = list(self.jobs.values())
+        for name, _, proc, testdir, _, _ in tasks:
+            logging.warning("Stopping unfinished test %s (pid %s); logs: %s", name, proc.pid, testdir)
+        try:
+            self.terminate_processes([task[2] for task in tasks])
+        finally:
+            self.executor.shutdown(wait=True)
+            for _, _, _, _, log_out, log_err in tasks:
+                log_out.close()
+                log_err.close()
+            self.jobs.clear()
+
     def done(self):
         return not (self.jobs or self.test_list)
 
@@ -882,6 +936,7 @@ class TestHandler:
                 time.time(),
                 subprocess.Popen(
                     [sys.executable, self.tests_dir + test_argv[0]] + test_argv[1:] + self.flags + portseed_arg + tmpdir_arg,
+                    start_new_session=(os.name == "posix"),
                     text=True,
                     stdout=log_stdout,
                     stderr=log_stderr,
@@ -891,18 +946,21 @@ class TestHandler:
                 log_stderr,
             ]
             fut = self.executor.submit(proc_wait, task)
-            self.jobs[fut] = test
+            self.jobs[fut] = task
         assert self.jobs  # Must not be empty here
 
         # Print remaining running jobs when all jobs have been started.
         if not self.test_list:
-            print("Remaining jobs: [{}]".format(", ".join(sorted(self.jobs.values()))))
+            print("Remaining jobs: [{}]".format(", ".join(sorted(task[0] for task in self.jobs.values()))))
 
         dot_count = 0
         while True:
             # Return all procs that have finished, if any. Otherwise sleep until there is one.
             procs = futures.wait(self.jobs.keys(), timeout=.5, return_when=futures.FIRST_COMPLETED)
             self.jobs = {fut: self.jobs[fut] for fut in procs.not_done}
+            # A failed driver may already have exited while its daemon lives.
+            # Reclaim that session immediately, avoiding stale PID ownership.
+            self.terminate_processes([job.result()[2] for job in procs.done])
             ret = []
             for job in procs.done:
                 (name, start_time, proc, testdir, log_out, log_err) = job.result()
