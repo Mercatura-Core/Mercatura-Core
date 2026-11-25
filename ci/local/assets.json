@@ -1,0 +1,6 @@
+{
+  "unit_test_data/script_assets_test.json": {
+    "url": "https://raw.githubusercontent.com/bitcoin-core/qa-assets/2e9ddaf8b12b11485104d9b09eac0540ca6c0914/unit_test_data/script_assets_test.json",
+    "sha256": "cd789a58ec45916e1721cdd14e82ca4c93100959f1cef4e229b22e3bf539f095"
+  }
+}

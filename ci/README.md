@@ -1,5 +1,10 @@
 # CI Scripts
 
+For the sequential local CI runner, platform coverage, setup, and retained
+diagnostic reports, see [Mercatura local CI](../doc/local-ci.md). Start with
+`./ci/mercatura-local-ci.sh --help`; it keeps builds and test data under
+`work/local-ci/` and does not dispatch GitHub Actions.
+
 This directory contains scripts for each build step in each build stage.
 
 ## Running a Stage Locally
