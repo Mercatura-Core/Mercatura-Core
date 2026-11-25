@@ -62,7 +62,7 @@ public:
 };
 
 /** Internal helper */
-void assertion_fail(const std::source_location& loc, std::string_view assertion);
+[[noreturn]] void assertion_fail(const std::source_location& loc, std::string_view assertion);
 
 /** Helper for CHECK_NONFATAL() */
 template <typename T>

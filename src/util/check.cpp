@@ -31,7 +31,7 @@ NonFatalCheckError::NonFatalCheckError(std::string_view msg, const std::source_l
 
 bool g_detail_test_only_CheckFailuresAreExceptionsNotAborts{false};
 
-void assertion_fail(const std::source_location& loc, std::string_view assertion)
+[[noreturn]] void assertion_fail(const std::source_location& loc, std::string_view assertion)
 {
     if (g_detail_test_only_CheckFailuresAreExceptionsNotAborts) {
         throw NonFatalCheckError{assertion, loc};
