@@ -2,7 +2,10 @@
 # Copyright (c) 2026 The Mercatura developers
 # Distributed under the MIT software license.
 
-"""Mercatura native DGWv3 functional test on isolated main development chain."""
+"""Permanent-mainnet DGW reference vectors and recorded native-PoW acceptance."""
+
+import json
+from pathlib import Path
 
 from test_framework.messages import uint256_from_compact
 from test_framework.test_framework import BitcoinTestFramework
@@ -14,7 +17,7 @@ TARGET_SPACING = 150
 TARGET_TIMESPAN = 3600
 MIN_TIMESPAN = 1200
 MAX_TIMESPAN = 10800
-POW_LIMIT_BITS = 0x207fffff
+POW_LIMIT_BITS = 0x1f0fffff
 
 FAST_SPACING = 50
 SLOW_SPACING = 200
@@ -46,16 +49,8 @@ class MercaturaDGWTest(BitcoinTestFramework):
         self.num_nodes = 1
         self.setup_clean_chain = True
         self.uses_wallet = False
-
-        # Regtest deliberately disables retargeting. Use the isolated
-        # development main chain so real DGWv3 consensus is exercised with
-        # the current easy provisional genesis target suitable for CI.
-        self.chain = ""  # main
-
-        self.extra_args = [[
-            "-dnsseed=0",
-            "-fixedseeds=0",
-        ]]
+        self.chain = ""  # Permanent mainnet; never alter its difficulty.
+        self.extra_args = [["-dnsseed=0", "-fixedseeds=0", "-mocktime=1796101350"]]
 
     @staticmethod
     def bits_to_int(bits):
@@ -75,7 +70,7 @@ class MercaturaDGWTest(BitcoinTestFramework):
         """
         Independently calculate the nBits required for the next block.
 
-        history contains accepted headers in ascending height order,
+        history contains header dictionaries in ascending height order,
         including genesis and ending at the active tip.
         """
         last = history[-1]
@@ -92,39 +87,9 @@ class MercaturaDGWTest(BitcoinTestFramework):
         #
         target_headers = history[-DGW_WINDOW:]
 
-        average = None
-
-        for count, header in enumerate(
-            reversed(target_headers),
-            start=1,
-        ):
-            target = self.target_from_bits(
-                header["bits"]
-            )
-
-            if count == 1:
-                average = target
-                continue
-
-            #
-            # Match Mercatura's established DGWv3 recurrence exactly.
-            #
-            divisor = count + 1
-
-            if target >= average:
-                delta = target - average
-                average += delta // divisor
-            else:
-                delta = average - target
-
-                quotient = delta // divisor
-
-                if delta % divisor:
-                    quotient += 1
-
-                average -= quotient
-
-        assert average is not None
+        average = self.target_from_bits(target_headers[-1]["bits"])
+        for count, header in enumerate(reversed(target_headers[:-1]), start=2):
+            average = (average * count + self.target_from_bits(header["bits"])) // (count + 1)
 
         #
         # Measure H back to H-24 so the window contains 24 complete
@@ -142,323 +107,73 @@ class MercaturaDGWTest(BitcoinTestFramework):
             min(MAX_TIMESPAN, actual_timespan),
         )
 
-        #
-        # Match Mercatura's overflow-safe quotient/remainder scaling.
-        #
-        quotient, remainder = divmod(
-            average,
-            TARGET_TIMESPAN,
-        )
-
-        tail = (
-            remainder
-            * actual_timespan
-            // TARGET_TIMESPAN
-        )
-
-        pow_limit = self.pow_limit_target
-        quotient_limit = pow_limit // actual_timespan
-
-        if quotient > quotient_limit:
-            return compact_from_target(pow_limit)
-
-        scaled_quotient = quotient * actual_timespan
-
-        if tail > pow_limit - scaled_quotient:
-            return compact_from_target(pow_limit)
-
-        new_target = scaled_quotient + tail
-
-        if new_target > pow_limit:
-            new_target = pow_limit
-
-        return compact_from_target(new_target)
-
-    def mine_at_time(self, history, timestamp):
-        previous = history[-1]
-
-        gap = timestamp - previous["time"]
-
-        assert gap > 0
-
-        # Keep the synthetic timing scenarios bounded and deterministic.
-        assert gap <= TARGET_SPACING * 2
-
-        expected_bits = self.calculate_dgw_bits(
-            history
-        )
-
-        #
-        # setmocktime RPC is regtest-only, but startup -mocktime is available
-        # on testnet. Restart with the desired block timestamp.
-        #
-        self.restart_node(
-            0,
-            extra_args=[
-                f"-mocktime={timestamp}",
-            ],
-        )
-
-        node = self.nodes[0]
-
-        hashes = self.generatetodescriptor(
-            node,
-            1,
-            "raw(51)",
-        )
-
-        assert_equal(
-            len(hashes),
-            1,
-        )
-
-        header = node.getblockheader(
-            hashes[0],
-        )
-
-        assert_equal(
-            header["height"],
-            previous["height"] + 1,
-        )
-
-        assert_equal(
-            header["time"],
-            timestamp,
-        )
-
-        actual_bits = int(
-            header["bits"],
-            16,
-        )
-
-        self.log.debug(
-            f"height={header['height']} "
-            f"time={timestamp} "
-            f"expected_bits={expected_bits:08x} "
-            f"actual_bits={actual_bits:08x}"
-        )
-
-        assert_equal(
-            actual_bits,
-            expected_bits,
-        )
-
-        history.append(header)
-
-        return header
+        # Python integers provide an independent, unbounded arithmetic oracle.
+        target = min(average * actual_timespan // TARGET_TIMESPAN, self.pow_limit_target)
+        return compact_from_target(target)
 
     def run_test(self):
         node = self.nodes[0]
+        assert_equal(node.getblockchaininfo()["chain"], "main")
+        genesis = node.getblockheader(node.getblockhash(0))
+        assert_equal(genesis["hash"], "e10822155d7901d42232ed8a75eff88ab6016a8aac7805d6fa9012ccb952f3e3")
+        assert_equal(int(genesis["bits"], 16), 0x1f00ffff)
+        self.pow_limit_target = self.target_from_bits(POW_LIMIT_BITS)
 
-        self.log.info(
-            "Initializing Mercatura testnet DGW history"
-        )
+        # Arithmetic vectors are synthetic, never submitted as valid blocks.
+        # pow_tests independently exercises GetNextWorkRequired with the same
+        # histories, all clamp edges, mixed targets, and overflow cases.
+        def history(spacing, bits=0x1f00ffff):
+            return [{"height": h, "bits": bits, "time": genesis["time"] + h * spacing}
+                    for h in range(25)]
 
-        genesis_hash = node.getblockhash(0)
-        genesis = node.getblockheader(
-            genesis_hash,
-        )
+        nominal = history(TARGET_SPACING)
+        for height in range(24):
+            assert_equal(self.calculate_dgw_bits(nominal[:height + 1]), 0x1f00ffff)
+        assert_equal(self.calculate_dgw_bits(nominal), 0x1f00ffff)
+        for span, expected in ((1199, 0x1c055550), (1200, 0x1c055550),
+                               (1201, 0x1c055673), (10800, 0x1c2fffd0),
+                               (10799, 0x1c2ffeac), (10801, 0x1c2fffd0)):
+            headers = history(TARGET_SPACING, 0x1c0ffff0)
+            headers[-1]["time"] = headers[0]["time"] + span
+            assert_equal(self.calculate_dgw_bits(headers), expected)
+        headers = history(TARGET_SPACING, 0x1c0ffff0)
+        headers[0]["bits"] = 0x1c07fff8  # Timestamp anchor excluded from average.
+        assert_equal(self.calculate_dgw_bits(headers), 0x1c0ffff0)
+        for h in range(1, 25):
+            headers[h]["bits"] = 0x1c0ffff0 if h % 2 == 0 else 0x1c07fff8
+        assert_equal(self.calculate_dgw_bits(headers), 0x1c0c28e9)
+        assert_equal(self.calculate_dgw_bits(history(1000, POW_LIMIT_BITS)), POW_LIMIT_BITS)
+        mainnet_limit = self.pow_limit_target
+        try:
+            # Test-only near-256-bit arithmetic oracle; never a node parameter.
+            self.pow_limit_target = (1 << 256) - 1
+            assert_equal(self.calculate_dgw_bits(history(450, 0x2100ffff)), 0x2100ffff)
+            assert_equal(self.calculate_dgw_bits(history(50, 0x2100ffff)), 0x20555500)
+        finally:
+            self.pow_limit_target = mainnet_limit
 
-        history = [genesis]
+        # Replay the bounded fast/slow history formerly mined with dozens of
+        # expensive mainnet blocks. Native arithmetic coverage lives in pow_tests.
+        headers = nominal[:]
+        for spacing in [150] + [FAST_SPACING] * 25 + [SLOW_SPACING] * 24:
+            bits = self.calculate_dgw_bits(headers)
+            headers.append({"height": len(headers), "time": headers[-1]["time"] + spacing, "bits": bits})
+        assert_equal(headers[49]["time"] - headers[25]["time"], MIN_TIMESPAN)
+        assert_equal(headers[50]["bits"], 0x1e335b61)
+        for previous, current in zip(headers[50:], headers[51:]):
+            assert_equal(current["time"] - previous["time"], SLOW_SPACING)
+        assert self.target_from_bits(headers[49]["bits"]) < self.target_from_bits(headers[25]["bits"])
+        assert self.target_from_bits(headers[-1]["bits"]) > self.target_from_bits(headers[50]["bits"])
 
-        launch_bits = genesis["bits"]
-
-        self.pow_limit_target = self.target_from_bits(
-            POW_LIMIT_BITS
-        )
-
-        assert (
-            self.target_from_bits(launch_bits)
-            <= self.pow_limit_target
-        )
-
-        self.log.info(
-            f"Launch nBits: {launch_bits}"
-        )
-
-        timestamp = genesis["time"]
-
-        #
-        # Heights 1..24: startup target remains unchanged.
-        #
-        self.log.info(
-            "Mining 24-block nominal startup window"
-        )
-
-        for _ in range(DGW_WINDOW):
-            timestamp += TARGET_SPACING
-
-            header = self.mine_at_time(
-                history,
-                timestamp,
-            )
-
-            assert_equal(
-                header["bits"],
-                launch_bits,
-            )
-
-        assert_equal(
-            history[-1]["height"],
-            24,
-        )
-
-        #
-        # Height 25: first full DGW calculation.
-        #
-        self.log.info(
-            "Checking first DGW calculation at height 25"
-        )
-
-        timestamp += TARGET_SPACING
-
-        block25 = self.mine_at_time(
-            history,
-            timestamp,
-        )
-
-        assert_equal(
-            block25["height"],
-            25,
-        )
-
-        assert_equal(
-            block25["bits"],
-            launch_bits,
-        )
-
-        nominal_target = self.target_from_bits(
-            block25["bits"]
-        )
-
-        #
-        # Feed fast 50-second intervals into the rolling window.
-        #
-        self.log.info(
-            "Mining fast-spacing DGW window"
-        )
-
-        fast_headers = []
-        saw_per_block_retarget = False
-        previous_bits = block25["bits"]
-
-        for _ in range(DGW_WINDOW):
-            timestamp += FAST_SPACING
-
-            header = self.mine_at_time(
-                history,
-                timestamp,
-            )
-
-            fast_headers.append(header)
-
-            if header["bits"] != previous_bits:
-                saw_per_block_retarget = True
-
-            previous_bits = header["bits"]
-
-        assert saw_per_block_retarget
-
-        fast_tip = fast_headers[-1]
-
-        fast_target = self.target_from_bits(
-            fast_tip["bits"]
-        )
-
-        self.log.info(
-            f"Fast-window tip nBits: {fast_tip['bits']}"
-        )
-
-        # Lower target means greater difficulty.
-        assert fast_target < nominal_target
-
-        #
-        # The completed historical window is exactly the DGW lower clamp
-        # boundary: 24 * 50 = 1200 seconds.
-        #
-        fast_window_span = (
-            history[-1]["time"]
-            - history[-DGW_WINDOW - 1]["time"]
-        )
-
-        assert_equal(
-            fast_window_span,
-            MIN_TIMESPAN,
-        )
-
-        #
-        # Mine one additional fast block so its nBits is calculated from that
-        # exact 1200-second historical window.
-        #
-        self.log.info(
-            "Checking DGW lower-timespan boundary"
-        )
-
-        timestamp += FAST_SPACING
-
-        lower_boundary_block = self.mine_at_time(
-            history,
-            timestamp,
-        )
-
-        lower_boundary_target = self.target_from_bits(
-            lower_boundary_block["bits"]
-        )
-
-        assert lower_boundary_target <= fast_target
-
-        #
-        # Feed slower 200-second blocks into the rolling window.
-        #
-        self.log.info(
-            "Mining slow-spacing DGW window"
-        )
-
-        slow_headers = []
-
-        for _ in range(DGW_WINDOW):
-            timestamp += SLOW_SPACING
-
-            header = self.mine_at_time(
-                history,
-                timestamp,
-            )
-
-            slow_headers.append(header)
-
-        slow_tip = slow_headers[-1]
-
-        slow_target = self.target_from_bits(
-            slow_tip["bits"]
-        )
-
-        self.log.info(
-            f"Slow-window tip nBits: {slow_tip['bits']}"
-        )
-
-        # Greater target means easier difficulty.
-        assert slow_target > lower_boundary_target
-
-        #
-        # Verify the intended slow-spacing test interval exactly.
-        #
-        for previous, current in zip(
-            slow_headers,
-            slow_headers[1:],
-        ):
-            assert_equal(
-                current["time"] - previous["time"],
-                SLOW_SPACING,
-            )
-
-            assert (
-                current["time"] - previous["time"]
-                <= TARGET_SPACING * 2
-            )
-
-        self.log.info(
-            "Mercatura native DGWv3 functional test passed"
-        )
+        # Native-PoW integration: no simulation or difficulty override. Validate
+        # an actual mined mainnet block through the normal submitblock path.
+        fixture = json.loads((Path(__file__).resolve().parent / "data/mercatura_mainnet_pow.json").read_text())
+        assert_equal(node.submitblock(fixture["block"]), None)
+        assert_equal(node.getbestblockhash(), fixture["hash"])
+        header = node.getblockheader(fixture["hash"])
+        assert_equal(header["height"], 1)
+        assert_equal(int(header["bits"], 16), self.calculate_dgw_bits([genesis]))
+        assert_equal(node.verifychain(4, 0), True)
 
 
 if __name__ == "__main__":

@@ -599,6 +599,93 @@ BOOST_AUTO_TEST_CASE(dgw_pow_limit_ceiling)
         POW_LIMIT_BITS);
 }
 
+// Independent Python arbitrary-precision reference vectors from mercatura_dgw.py.
+// Synthetic indices exercise real mainnet DGW without performing nonce search.
+BOOST_AUTO_TEST_CASE(dgw_permanent_mainnet_rolling_history)
+{
+    const auto main = CreateChainParams(*m_node.args, ChainType::MAIN);
+    const auto& consensus = main->GetConsensus();
+    const std::array<uint32_t, 50> expected{
+        0x1f00ffffU,
+        0x1f00ffffU,
+        0x1f00f8e2U,
+        0x1f00f13cU,
+        0x1f00e951U,
+        0x1f00e129U,
+        0x1f00d8c8U,
+        0x1f00d033U,
+        0x1f00c772U,
+        0x1f00be89U,
+        0x1f00b580U,
+        0x1f00ac5dU,
+        0x1f00a328U,
+        0x1f0099e9U,
+        0x1f0090a7U,
+        0x1f00876aU,
+        0x1e7e3b4aU,
+        0x1e752203U,
+        0x1e6c270fU,
+        0x1e6352e8U,
+        0x1e5aae03U,
+        0x1e5240c5U,
+        0x1e4a1376U,
+        0x1e422e39U,
+        0x1e3a98f9U,
+        0x1e335b61U,
+        0x1e30882aU,
+        0x1e338cfdU,
+        0x1e362ae3U,
+        0x1e38590dU,
+        0x1e3a2343U,
+        0x1e3b9585U,
+        0x1e3cbbc7U,
+        0x1e3da1f0U,
+        0x1e3e53f6U,
+        0x1e3edddcU,
+        0x1e3f4bc2U,
+        0x1e3fa9eaU,
+        0x1e4004bcU,
+        0x1e4068dfU,
+        0x1e40e33bU,
+        0x1e4180fdU,
+        0x1e424fb4U,
+        0x1e435d55U,
+        0x1e44b84cU,
+        0x1e466f8fU,
+        0x1e4892b7U,
+        0x1e4b3217U,
+        0x1e4e5edaU,
+        0x1e522b23U,
+    };
+    auto blocks = BuildDGWChain(75, main->GenesisBlock().nBits, main->GenesisBlock().nTime, 150);
+    for (size_t height = 25; height < blocks.size(); ++height) {
+        const int spacing = height == 25 ? 150 : height <= 50 ? 50 :
+                                                                200;
+        blocks[height].nTime = blocks[height - 1].nTime + spacing;
+        CBlockHeader next;
+        next.nTime = blocks[height].nTime;
+        const auto bits = GetNextWorkRequired(&blocks[height - 1], &next, consensus);
+        BOOST_CHECK_EQUAL(bits, expected[height - 25]);
+        blocks[height].nBits = bits;
+    }
+    BOOST_CHECK(blocks[49].nBits < blocks[25].nBits);
+    BOOST_CHECK(blocks[74].nBits > blocks[50].nBits);
+}
+
+BOOST_AUTO_TEST_CASE(dgw_scaling_avoids_uint256_overflow)
+{
+    const auto main = CreateChainParams(*m_node.args, ChainType::MAIN);
+    auto synthetic = main->GetConsensus();
+    // Test-only arithmetic ceiling: production mainnet parameters stay intact.
+    synthetic.powLimit = uint256{"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"};
+    auto blocks = BuildDGWChain(25, 0x2100ffffU, 1'700'000'000, 450);
+    CBlockHeader next;
+    next.nTime = blocks.back().nTime + 450;
+    BOOST_CHECK_EQUAL(GetNextWorkRequired(&blocks.back(), &next, synthetic), 0x2100ffffU);
+    blocks.back().nTime = blocks.front().nTime + 1200;
+    BOOST_CHECK_EQUAL(GetNextWorkRequired(&blocks.back(), &next, synthetic), 0x20555500U);
+}
+
 BOOST_AUTO_TEST_CASE(min_difficulty_delay_rule)
 {
     const auto test_params =

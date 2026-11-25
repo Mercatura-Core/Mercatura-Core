@@ -5,9 +5,9 @@
 > **Mercatura note:** This is an inherited Bitcoin Core periodic-retarget
 > fixture and is not valid for Mercatura's every-block DGW consensus.
 > `mining_mainnet.py` is therefore excluded from the default functional-test
-> runner. A Mercatura-specific mainnet mining fixture will be created after
-> mainnet genesis, powLimit, launch nBits, and related launch parameters are
-> finalized.
+> runner. Permanent-mainnet DGW coverage uses `mercatura_dgw.py` and
+> `pow_tests`; the native-PoW ingress fixture is `mercatura_mainnet_pow.json`
+> described below.
 
 For the original Bitcoin Core test, difficulty is maximally increased in the
 first (and only) periodic-retarget window by producing blocks approximately
@@ -56,3 +56,27 @@ The `getblocktemplate` RPC code needs to be patched to ignore not being connecte
 to any peers, and to ignore the IBD status check.
 
 On macOS use `faketime "@$t"` instead.
+
+## mercatura_mainnet_pow.json
+
+A 260-byte height-1 block mined by `generatetoaddress` with native MercaHash V2
+on the permanent mainnet genesis. Its source CI block file is recorded in the
+JSON. The block identifier is
+`c3fd3623a25134874954ae099d58b6046a1ada52682d0eaf9af78c61871b044b`;
+header nBits is `0x1f00ffff`, timestamp `1796101350`, nonce `33059`.
+The sole transaction is a native witness-v2 PQ coinbase plus witness commitment.
+This is public test data; the payout is never spent and no private key is needed.
+
+`mercatura_dgw.py` submits this block through normal mainnet validation.
+`mercatura_witness_resource.py` uses fresh mainnet receivers for full-block,
+compact-block and chunk ingress. Each receiver validates its actual V2 PoW,
+commitments and payout. Malformed alternate bodies retain the original header;
+all rejection/recovery and both reindex assertions remain active.
+
+Routine DGW arithmetic uses synthetic `CBlockIndex` histories in `pow_tests`,
+including permanent-mainnet startup and rolling fast/slow vectors, 24-target
+averaging, both clamp edges, ceiling and overflow. Python uses unbounded integer
+arithmetic as an independent reference. Neither fixture mining nor a PoW
+simulation is needed for the functional ingress scenarios. Fresh nonce search
+remains covered by the native solo-mining and MercaHash tests on existing regtest
+parameters; these mainnet fixtures exercise native proof verification instead.
