@@ -11,10 +11,13 @@
 #include <util/sock.h>
 #include <util/translation.h>
 
-#include <array>
 #include <algorithm>
+#include <array>
+#include <cerrno>
 #include <charconv>
+#include <chrono>
 #include <csignal>
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <optional>
@@ -22,6 +25,13 @@
 #include <string_view>
 #include <thread>
 #include <vector>
+
+#ifdef WIN32
+#include <windows.h>
+#else
+#include <poll.h>
+#include <unistd.h>
+#endif
 
 const TranslateFn G_TRANSLATION_FUN{};
 
@@ -42,6 +52,27 @@ std::unique_ptr<Sock> Socket()
     const SOCKET descriptor = static_cast<SOCKET>(socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
     Require(descriptor != INVALID_SOCKET, "test socket creation failed");
     return std::make_unique<Sock>(descriptor);
+}
+// A bounded renewable lease over a pipe owned by the Python context. EOF
+// terminates the bridge even if the injector socket remains connected.
+int OwnerHeartbeat()
+{
+    char bytes[32];
+#ifdef WIN32
+    const HANDLE pipe{GetStdHandle(STD_INPUT_HANDLE)};
+    DWORD available{0}, received{0};
+    if (!PeekNamedPipe(pipe, nullptr, 0, nullptr, &available, nullptr)) return -1;
+    if (!available) return 0;
+    if (!ReadFile(pipe, bytes, std::min<DWORD>(available, sizeof(bytes)), &received, nullptr) || !received) return -1;
+    return 1;
+#else
+    pollfd pipe{STDIN_FILENO, POLLIN, 0};
+    const int ready{poll(&pipe, 1, 0)};
+    if (ready < 0) return errno == EINTR ? 0 : -1;
+    if (!ready) return 0;
+    const auto received{read(STDIN_FILENO, bytes, sizeof(bytes))};
+    return received > 0 ? 1 : -1;
+#endif
 }
 // Exactly one message per direction can wait for the opposite transport.
 struct Direction {
@@ -135,8 +166,19 @@ int main(int argc, char** argv)
         auto encrypted = pq::MakePQTransport(context, true, destination, "", false);
         V1Transport envelope{0};
         Direction to_pq{envelope, *encrypted, *plain, {}, {}}, to_python{*encrypted, envelope, *remote, {}, {}};
-        const auto deadline = pq::Clock::now() + 300s;
+        unsigned lease_seconds{30};
+        if (const char* value = std::getenv("MERCATURA_TEST_PEER_LEASE_SECONDS")) {
+            const std::string_view text{value};
+            const auto result = std::from_chars(text.data(), text.data() + text.size(), lease_seconds);
+            Require(result.ec == std::errc{} && result.ptr == text.data() + text.size() && lease_seconds >= 1 && lease_seconds <= 300,
+                    "invalid test peer owner lease");
+        }
+        const auto lease = std::chrono::seconds{lease_seconds};
+        auto deadline = pq::Clock::now() + lease;
         while (!stopped && pq::Clock::now() < deadline) {
+            const int owner{OwnerHeartbeat()};
+            if (owner < 0) break;
+            if (owner > 0) deadline = pq::Clock::now() + lease;
             if (!encrypted->Poll() || !Write(*encrypted, *remote) || !Write(envelope, *plain) || !to_pq.Read() || !to_python.Read()) break;
             std::this_thread::sleep_for(1ms);
         }

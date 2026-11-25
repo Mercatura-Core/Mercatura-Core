@@ -10,6 +10,7 @@ from pathlib import Path
 import os
 import subprocess
 import time
+import threading
 
 from test_framework.util import p2p_port
 
@@ -32,16 +33,30 @@ class PQP2PBridge:
         self.log_file = root / f'pq-test-peer-{index}.log'
         self.process = None
         self.streams = []
+        self.stopping = threading.Event()
+        self.heartbeat = None
 
     def __enter__(self):
-        self.streams = [self.port_file.open('xb'), self.log_file.open('xb')]
-        self.process = subprocess.Popen(self.command, stdin=subprocess.DEVNULL,
-                                        stdout=self.streams[0], stderr=self.streams[1])
         try:
+            self.streams.append(self.port_file.open('xb'))
+            self.streams.append(self.log_file.open('xb'))
+            self.process = subprocess.Popen(self.command, stdin=subprocess.PIPE, bufsize=0,
+                                            stdout=self.streams[0], stderr=self.streams[1])
+
+            def renew_lease():
+                try:
+                    while not self.stopping.is_set():
+                        self.process.stdin.write(b".")
+                        self.stopping.wait(1)
+                except (BrokenPipeError, OSError):
+                    pass  # Readiness/P2P checks report native bridge failure.
+
+            self.heartbeat = threading.Thread(target=renew_lease, name="pq-peer-owner", daemon=True)
+            self.heartbeat.start()
             deadline = time.monotonic() + 15
             while time.monotonic() < deadline:
                 if self.process.poll() is not None:
-                    raise RuntimeError('Owned PQ injector exited before listen readiness')
+                    raise RuntimeError(f'Owned PQ injector exited before readiness; see {self.log_file}')
                 text = self.port_file.read_text().strip()
                 if text.isdecimal():
                     self.port = int(text)
@@ -54,13 +69,28 @@ class PQP2PBridge:
             raise
 
     def __exit__(self, *_):
-        if self.process is not None:
-            if self.process.poll() is None:
-                self.process.terminate()
-            try:
-                self.process.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                self.process.kill()
-                self.process.wait(timeout=5)
-        for stream in self.streams:
-            stream.close()
+        self.stopping.set()
+        try:
+            if self.heartbeat is not None:
+                self.heartbeat.join(timeout=5)
+                if self.heartbeat.is_alive():
+                    # Killing a wedged reader also unblocks a pipe writer.
+                    self.process.kill()
+                    self.process.wait(timeout=5)
+                    self.heartbeat.join(timeout=5)
+            if self.process is not None:
+                if not self.process.stdin.closed:
+                    self.process.stdin.close()
+                try:
+                    self.process.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    self.process.terminate()
+                    try:
+                        self.process.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        self.process.kill()
+                        self.process.wait(timeout=5)
+        finally:
+            for stream in self.streams:
+                stream.close()
+        assert self.heartbeat is None or not self.heartbeat.is_alive(), 'PQ bridge lease worker did not stop'
