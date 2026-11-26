@@ -8,20 +8,68 @@
 #include <pow.h>
 #include <script/script.h>
 #include <streams.h>
-#include <test/util/random.h>
 #include <test/util/common.h>
+#include <test/util/random.h>
 #include <test/util/setup_common.h>
 #include <util/chaintype.h>
 #include <util/strencodings.h>
 
+#include <boost/test/unit_test.hpp>
+
 #include <array>
 #include <limits>
 #include <span>
+#include <string>
 #include <vector>
 
-#include <boost/test/unit_test.hpp>
-
 BOOST_FIXTURE_TEST_SUITE(pow_tests, BasicTestingSetup)
+
+BOOST_AUTO_TEST_CASE(mercahash_pow_diagnostics)
+{
+    const auto params{CreateChainParams(*m_node.args, ChainType::REGTEST)};
+    auto consensus{params->GetConsensus()};
+    CBlockHeader header{params->GenesisBlock()};
+    std::vector<unsigned char> serialized_header;
+    VectorWriter{serialized_header, 0, header};
+    PoWHashContext context;
+    PoWCheckDiagnostics diagnostics;
+
+    const bool observed{CheckProofOfWork(header, consensus, context, 0, &diagnostics)};
+    BOOST_CHECK(observed == CheckProofOfWork(header, consensus, context, 0));
+    BOOST_REQUIRE(diagnostics.hash.has_value());
+    BOOST_REQUIRE(diagnostics.hashed_header.has_value());
+    BOOST_CHECK(HexStr(*diagnostics.hashed_header) == HexStr(serialized_header));
+    BOOST_CHECK(diagnostics.version == mercahash::Version::V1);
+    BOOST_CHECK(diagnostics.candidate_height == 0);
+    BOOST_CHECK(!diagnostics.activation_height);
+    BOOST_CHECK(diagnostics.pow_limit == consensus.powLimit);
+    BOOST_CHECK_EQUAL(diagnostics.bits, header.nBits);
+    BOOST_CHECK_EQUAL(diagnostics.hashes_before, 0U);
+    BOOST_CHECK_EQUAL(diagnostics.hashes_after, 1U);
+    BOOST_CHECK_EQUAL(diagnostics.scratchpad_bytes, mercahash::V1_SCRATCHPAD_BYTES);
+    BOOST_CHECK(!diagnostics.simulated);
+    BOOST_CHECK(CheckProofOfWorkImpl(*diagnostics.hash, diagnostics.bits, consensus) == observed);
+
+    // Formatting must preserve the original solve even if the candidate has
+    // since changed, and must not perform another hash.
+    ++header.nNonce;
+    const auto count{context.HashesComputed()};
+    const auto description{DescribePoWCheck(header, diagnostics)};
+    BOOST_CHECK(description.find("hashed_header=" + HexStr(serialized_header)) != std::string::npos);
+    BOOST_CHECK(description.find("pow_hash=" + diagnostics.hash->GetHex()) != std::string::npos);
+    BOOST_CHECK_EQUAL(context.HashesComputed(), count);
+
+    // An early failure must clear old hash/version data rather than report a
+    // previous candidate's successful check as the rejected candidate's hash.
+    consensus.nMercaHashV2Height = 0;
+    BOOST_CHECK(!CheckProofOfWork(header, consensus, context, std::nullopt, &diagnostics));
+    BOOST_CHECK(!diagnostics.hash);
+    BOOST_CHECK(!diagnostics.hashed_header);
+    BOOST_CHECK(!diagnostics.version);
+    BOOST_CHECK(diagnostics.activation_height == 0);
+    BOOST_CHECK_EQUAL(context.HashesComputed(), count);
+    BOOST_CHECK(DescribePoWCheck(header, diagnostics).find("pow_hash=not-computed") != std::string::npos);
+}
 
 BOOST_AUTO_TEST_CASE(public_testnet_mercahash_v2_17000)
 {

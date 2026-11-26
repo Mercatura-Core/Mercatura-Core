@@ -140,7 +140,8 @@ static bool SolveBlockPoW(
     ChainstateManager& chainman,
     CBlock& block,
     uint64_t& max_tries,
-    PoWHashContext& pow_context)
+    PoWHashContext& pow_context,
+    PoWCheckDiagnostics* diagnostics = nullptr)
 {
     const auto height{[&]() -> std::optional<int64_t> {
         LOCK(cs_main);
@@ -155,7 +156,8 @@ static bool SolveBlockPoW(
                block,
                chainman.GetConsensus(),
                pow_context,
-               height) &&
+               height,
+               diagnostics) &&
            !chainman.m_interrupt) {
         ++block.nNonce;
         --max_tries;
@@ -181,7 +183,8 @@ static bool GenerateBlock(
     block_out.reset();
     block.hashMerkleRoot = BlockMerkleRoot(block);
 
-    if (!SolveBlockPoW(chainman, block, max_tries, pow_context)) {
+    PoWCheckDiagnostics solved;
+    if (!SolveBlockPoW(chainman, block, max_tries, pow_context, &solved)) {
         return false;
     }
 
@@ -190,6 +193,11 @@ static bool GenerateBlock(
     if (!process_new_block) return true;
 
     if (!chainman.ProcessNewBlock(block_out, /*force_processing=*/true, /*min_pow_checked=*/true, nullptr)) {
+        LogError("PoW diagnostics stage=rpc-solve %s\n", DescribePoWCheck(*block_out, solved));
+        // One independent check on local submission failure only. Observe the
+        // disagreement without retrying mining or changing the RPC result.
+        LogError("PoW diagnostics stage=rpc-fresh %s\n",
+                 DescribeFreshPoWCheck(*block_out, chainman.GetConsensus(), solved.candidate_height));
         throw JSONRPCError(RPC_INTERNAL_ERROR, "ProcessNewBlock, block not accepted");
     }
 

@@ -434,7 +434,8 @@ void TestChain100Setup::mineBlocks(int num_blocks)
 CBlock TestChain100Setup::CreateBlock(
     const std::vector<CMutableTransaction>& txns,
     const CScript& scriptPubKey,
-    Chainstate& chainstate)
+    Chainstate& chainstate,
+    PoWCheckDiagnostics* diagnostics)
 {
     BlockAssembler::Options options;
     options.coinbase_output_script = scriptPubKey;
@@ -451,7 +452,8 @@ CBlock TestChain100Setup::CreateBlock(
         block,
         m_node.chainman->GetConsensus(),
         m_pow_hash_context,
-        WITH_LOCK(cs_main, return int64_t{Assert(m_node.chainman->m_blockman.LookupBlockIndex(block.hashPrevBlock))->nHeight} + 1))) {
+        WITH_LOCK(cs_main, return int64_t{Assert(m_node.chainman->m_blockman.LookupBlockIndex(block.hashPrevBlock))->nHeight} + 1),
+        diagnostics)) {
         ++block.nNonce;
     }
 
@@ -461,15 +463,31 @@ CBlock TestChain100Setup::CreateBlock(
 CBlock TestChain100Setup::CreateAndProcessBlock(
     const std::vector<CMutableTransaction>& txns,
     const CScript& scriptPubKey,
-    Chainstate* chainstate)
+    Chainstate* chainstate,
+    bool expect_valid)
 {
     if (!chainstate) {
         chainstate = &Assert(m_node.chainman)->ActiveChainstate();
     }
 
-    CBlock block = this->CreateBlock(txns, scriptPubKey, *chainstate);
+    PoWCheckDiagnostics solved;
+    CBlock block = this->CreateBlock(txns, scriptPubKey, *chainstate, &solved);
     std::shared_ptr<const CBlock> shared_pblock = std::make_shared<const CBlock>(block);
-    Assert(m_node.chainman)->ProcessNewBlock(shared_pblock, true, true, nullptr);
+    const bool processed{Assert(m_node.chainman)->ProcessNewBlock(shared_pblock, true, true, nullptr)};
+    // ProcessNewBlock may return true even if ConnectBlock rejected the block
+    // and ActivateBestChain continued on the old tip. Check connection as well.
+    const bool connected{WITH_LOCK(cs_main, {
+        const auto* index{m_node.chainman->m_blockman.LookupBlockIndex(block.GetHash())};
+        return index && chainstate->m_chain.Contains(index);
+    })};
+    if (expect_valid && (!processed || !connected)) {
+        const auto solved_description{DescribePoWCheck(block, solved)};
+        LogError("PoW diagnostics stage=test-solve %s\n", solved_description);
+        throw std::runtime_error(strprintf("CreateAndProcessBlock: unexpected rejection processed=%d connected=%d "
+                                           "solved={%s} fresh={%s}; see validation log for rejection reason",
+                                           processed, connected, solved_description,
+                                           DescribeFreshPoWCheck(block, m_node.chainman->GetConsensus(), solved.candidate_height)));
+    }
 
     return block;
 }

@@ -4265,12 +4265,15 @@ static bool CheckBlockHeader(
         PoWHashContext local_pow_context;
         PoWHashContext& context{
             pow_context ? *pow_context : local_pow_context};
+        PoWCheckDiagnostics diagnostics;
 
         if (!CheckProofOfWork(
                 block,
                 consensusParams,
                 context,
-                candidate_height)) {
+                candidate_height,
+                &diagnostics)) {
+            LogDebug(BCLog::VALIDATION, "PoW diagnostics stage=validation %s\n", DescribePoWCheck(block, diagnostics));
             return state.Invalid(
                 BlockValidationResult::BLOCK_INVALID_HEADER,
                 "high-hash",

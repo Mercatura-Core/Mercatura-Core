@@ -10,9 +10,12 @@
 #include <crypto/mercahash.h>
 #include <primitives/block.h>
 #include <streams.h>
+#include <tinyformat.h>
 #include <uint256.h>
 #include <util/check.h>
+#include <util/strencodings.h>
 
+#include <algorithm>
 #include <array>
 #include <cassert>
 #include <limits>
@@ -250,7 +253,8 @@ unsigned int GetNextWorkRequired(const CBlockIndex* pindexLast, const CBlockHead
 uint256 GetPoWHash(
     const CBlockHeader& header,
     std::span<unsigned char> scratchpad,
-    mercahash::Version version)
+    mercahash::Version version,
+    PoWCheckDiagnostics* diagnostics)
 {
     if (scratchpad.size() != mercahash::ScratchpadBytes(version)) throw std::invalid_argument{"Wrong PoW scratchpad size"};
     std::vector<unsigned char> serialized_header;
@@ -266,6 +270,12 @@ uint256 GetPoWHash(
         serialized_header.size() ==
         mercahash::HEADER_SIZE);
 
+    if (diagnostics) {
+        diagnostics->hashed_header.emplace();
+        std::copy(serialized_header.begin(), serialized_header.end(), diagnostics->hashed_header->begin());
+        diagnostics->version = version;
+    }
+
     std::array<unsigned char, mercahash::OUTPUT_SIZE>
         output{};
 
@@ -277,9 +287,10 @@ uint256 GetPoWHash(
 
     // Preserve the raw MercaHash bytes exactly. uint256's span
     // constructor copies the bytes without reversing them.
-    return uint256{
-        std::span<const unsigned char>{output}
-    };
+    const uint256 hash{
+        std::span<const unsigned char>{output}};
+    if (diagnostics) diagnostics->hash = hash;
+    return hash;
 }
 
 mercahash::Version GetPoWVersion(const Consensus::Params& params, int64_t candidate_height)
@@ -290,7 +301,8 @@ mercahash::Version GetPoWVersion(const Consensus::Params& params, int64_t candid
         ? mercahash::Version::V2 : mercahash::Version::V1;
 }
 
-uint256 PoWHashContext::GetHash(const CBlockHeader& header, mercahash::Version version)
+uint256 PoWHashContext::GetHash(const CBlockHeader& header, mercahash::Version version,
+                                PoWCheckDiagnostics* diagnostics)
 {
     const auto bytes{mercahash::ScratchpadBytes(version)};
     if (m_scratchpad.size() != bytes) {
@@ -298,24 +310,75 @@ uint256 PoWHashContext::GetHash(const CBlockHeader& header, mercahash::Version v
         // reorg back to V1. No permanent 128 MiB allocation for V2 workers.
         std::vector<unsigned char>(bytes).swap(m_scratchpad);
     }
-    const uint256 hash{GetPoWHash(header, m_scratchpad, version)};
+    const uint256 hash{GetPoWHash(header, m_scratchpad, version, diagnostics)};
     ++m_hashes_computed;
+    if (diagnostics) {
+        diagnostics->hashes_after = m_hashes_computed;
+        diagnostics->scratchpad_bytes = m_scratchpad.size();
+    }
     return hash;
 }
 
 bool CheckProofOfWork(const CBlockHeader& header, const Consensus::Params& params,
-                      PoWHashContext& context, std::optional<int64_t> candidate_height)
+                      PoWHashContext& context, std::optional<int64_t> candidate_height,
+                      PoWCheckDiagnostics* diagnostics)
 {
+    if (diagnostics) {
+        *diagnostics = {};
+        diagnostics->candidate_height = candidate_height;
+        diagnostics->activation_height = params.nMercaHashV2Height;
+        diagnostics->pow_limit = params.powLimit;
+        diagnostics->bits = header.nBits;
+        diagnostics->hashes_before = diagnostics->hashes_after = context.HashesComputed();
+        diagnostics->scratchpad_bytes = context.ScratchpadSize();
+    }
     // An unverified peer height or an active-tip height is never a substitute.
     if ((!candidate_height && params.nMercaHashV2Height) || (candidate_height && (*candidate_height < 0 || *candidate_height > std::numeric_limits<int>::max())) ||
         (params.nMercaHashV2Height && *params.nMercaHashV2Height < 0)) return false;
     // Genesis fixtures are independently mined and must also connect/reindex
     // with their real proof in tests whose later blocks use simulated PoW.
     if (EnableFuzzDeterminism() && candidate_height != 0) {
+        if (diagnostics) diagnostics->simulated = true;
         return (header.GetHash().data()[31] & 0x80) == 0;
     }
     const auto version{GetPoWVersion(params, candidate_height.value_or(0))};
-    return CheckProofOfWorkImpl(context.GetHash(header, version), header.nBits, params);
+    const auto hash{context.GetHash(header, version, diagnostics)};
+    const auto bits{header.nBits};
+    if (diagnostics) diagnostics->bits = bits;
+    return CheckProofOfWorkImpl(hash, bits, params);
+}
+
+std::string DescribePoWCheck(const CBlockHeader& header, const PoWCheckDiagnostics& diagnostics)
+{
+    std::vector<unsigned char> current_header;
+    VectorWriter{current_header, 0, header};
+    const auto target{DeriveTarget(diagnostics.bits, diagnostics.pow_limit)};
+    return strprintf("block=%s header=%s hashed_header=%s height=%s v2_height=%s version=%s mode=%s "
+                     "bits=%08x target=%s pow_limit=%s pow_hash=%s hashes_before=%u hashes_after=%u scratchpad_bytes=%u",
+                     header.GetHash().GetHex(), HexStr(current_header),
+                     diagnostics.hashed_header ? HexStr(*diagnostics.hashed_header) : "unavailable",
+                     diagnostics.candidate_height ? strprintf("%d", *diagnostics.candidate_height) : "unknown",
+                     diagnostics.activation_height ? strprintf("%d", *diagnostics.activation_height) : "disabled",
+                     diagnostics.version ? strprintf("%d", static_cast<int>(*diagnostics.version)) : "unchecked",
+                     diagnostics.simulated ? "simulated" : "real",
+                     diagnostics.bits, target ? target->GetHex() : "invalid", diagnostics.pow_limit.GetHex(),
+                     diagnostics.hash ? diagnostics.hash->GetHex() : "not-computed",
+                     diagnostics.hashes_before, diagnostics.hashes_after, diagnostics.scratchpad_bytes);
+}
+
+std::string DescribeFreshPoWCheck(const CBlockHeader& header, const Consensus::Params& params,
+                                  std::optional<int64_t> candidate_height)
+{
+    try {
+        PoWHashContext context;
+        PoWCheckDiagnostics diagnostics;
+        const bool valid{CheckProofOfWork(header, params, context, candidate_height, &diagnostics)};
+        return strprintf("valid=%d %s", valid, DescribePoWCheck(header, diagnostics));
+    } catch (const std::exception& e) {
+        // Diagnostics must not replace the original rejection with a scratchpad
+        // allocation or hashing error (especially during resource exhaustion).
+        return strprintf("unavailable: %s", e.what());
+    }
 }
 
 // Bypasses the actual proof of work check during fuzz testing with a simplified validation checking whether

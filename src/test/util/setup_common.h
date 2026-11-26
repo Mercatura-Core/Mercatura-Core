@@ -164,12 +164,14 @@ struct TestChain100Setup : public TestingSetup {
 
     /**
      * Create a new block with just given transactions, coinbase paying to
-     * scriptPubKey, and try to add it to the current chain.
+     * scriptPubKey, and require it to connect to the specified chain.
      * If no chainstate is specified, default to the active.
+     * Explicit negative tests may set expect_valid=false and assert rejection themselves.
      */
     CBlock CreateAndProcessBlock(const std::vector<CMutableTransaction>& txns,
                                  const CScript& scriptPubKey,
-                                 Chainstate* chainstate = nullptr);
+                                 Chainstate* chainstate = nullptr,
+                                 bool expect_valid = true);
 
     /**
      * Create a new block with just given transactions, coinbase paying to
@@ -178,7 +180,8 @@ struct TestChain100Setup : public TestingSetup {
     CBlock CreateBlock(
         const std::vector<CMutableTransaction>& txns,
         const CScript& scriptPubKey,
-        Chainstate& chainstate);
+        Chainstate& chainstate,
+        PoWCheckDiagnostics* diagnostics = nullptr);
 
     //! Mine a series of new blocks on the active chain.
     void mineBlocks(int num_blocks);

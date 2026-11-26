@@ -8,15 +8,41 @@
 
 #include <consensus/params.h>
 #include <crypto/mercahash.h>
+#include <uint256.h>
 
+#include <array>
+#include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <span>
+#include <string>
 #include <vector>
 
 class CBlockHeader;
 class CBlockIndex;
-class uint256;
 class arith_uint256;
+
+/** Optional observation of an actual PoW check, never used to decide validity. */
+struct PoWCheckDiagnostics {
+    std::optional<int64_t> candidate_height;
+    std::optional<int> activation_height;
+    std::optional<mercahash::Version> version;
+    std::optional<std::array<unsigned char, mercahash::HEADER_SIZE>> hashed_header;
+    std::optional<uint256> hash;
+    uint256 pow_limit;
+    uint32_t bits{0};
+    uint64_t hashes_before{0};
+    uint64_t hashes_after{0};
+    std::size_t scratchpad_bytes{0};
+    bool simulated{false};
+};
+
+/** Failure-only formatting: current header versus bytes actually hashed, no transactions. */
+std::string DescribePoWCheck(const CBlockHeader& header, const PoWCheckDiagnostics& diagnostics);
+
+/** One failure-only independent check; reports allocation/hash errors without retrying submission. */
+std::string DescribeFreshPoWCheck(const CBlockHeader& header, const Consensus::Params& params,
+                                  std::optional<int64_t> candidate_height);
 
 /**
  * Convert nBits value to target.
@@ -41,7 +67,8 @@ unsigned int GetNextWorkRequired(const CBlockIndex* pindexLast, const CBlockHead
 uint256 GetPoWHash(
     const CBlockHeader& header,
     std::span<unsigned char> scratchpad,
-    mercahash::Version version = mercahash::Version::V1);
+    mercahash::Version version = mercahash::Version::V1,
+    PoWCheckDiagnostics* diagnostics = nullptr);
 
 /**
  * Reusable, version-aware MercaHash proof-of-work context.
@@ -63,7 +90,8 @@ public:
     PoWHashContext& operator=(PoWHashContext&&) noexcept = default;
 
     // The one-argument overload retains its permanent V1 contract.
-    uint256 GetHash(const CBlockHeader& header, mercahash::Version version = mercahash::Version::V1);
+    uint256 GetHash(const CBlockHeader& header, mercahash::Version version = mercahash::Version::V1,
+                    PoWCheckDiagnostics* diagnostics = nullptr);
     std::size_t ScratchpadSize() const { return m_scratchpad.size(); }
 
     /** Number of completed memory-hard hashes (caller must serialize access). */
@@ -86,7 +114,8 @@ bool CheckProofOfWork(
     const CBlockHeader& header,
     const Consensus::Params&,
     PoWHashContext& context,
-    std::optional<int64_t> candidate_height = std::nullopt);
+    std::optional<int64_t> candidate_height = std::nullopt,
+    PoWCheckDiagnostics* diagnostics = nullptr);
 
 /** Only call with a height derived from the candidate's verified ancestry. */
 mercahash::Version GetPoWVersion(const Consensus::Params& params, int64_t candidate_height);
