@@ -5,6 +5,7 @@
 #include <common/args.h>
 #include <net_pq.h>
 #include <scheduler.h>
+#include <streams.h>
 #include <test/util/setup_common.h>
 #include <util/strencodings.h>
 #include <boost/test/unit_test.hpp>
@@ -28,6 +29,39 @@ struct SyntheticParams : CChainParams {
 }
 
 BOOST_FIXTURE_TEST_SUITE(pq_policy_tests, Fixture)
+BOOST_AUTO_TEST_CASE(mainnet_fixed_seeds_preserve_required_pq)
+{
+    ArgsManager args;
+    const auto params = CreateChainParams(args, ChainType::MAIN);
+    BOOST_CHECK(params->DNSSeeds().empty());
+    BOOST_REQUIRE_EQUAL(params->FixedSeeds().size(), 16U);
+    BOOST_REQUIRE(RequiredMode(params->GetChainType()));
+    BOOST_CHECK_THROW(RequiredMode(params->GetChainType(), "off"), std::runtime_error);
+
+    // Match ConvertSeeds' endpoint decoding and service flags. No sockets or
+    // connection-manager threads are created: public seeds are never contacted.
+    ParamsStream seeds{SpanReader{params->FixedSeeds()}, CAddress::V2_NETWORK};
+    auto context = std::make_shared<Context>(NetworkForChain(*params));
+    NodeId id{0};
+    for (const auto* expected : {"187.127.96.11", "2.25.183.215"}) {
+        BOOST_REQUIRE(!seeds.empty());
+        CService endpoint;
+        seeds >> endpoint;
+        BOOST_CHECK(endpoint.IsIPv4());
+        BOOST_CHECK_EQUAL(endpoint.ToStringAddr(), expected);
+        BOOST_CHECK_EQUAL(endpoint.GetPort(), 27777);
+        const CAddress address{endpoint, SeedsServiceFlags()};
+        for (const auto type : {ConnectionType::OUTBOUND_FULL_RELAY, ConnectionType::BLOCK_RELAY, ConnectionType::FEELER}) {
+            CNode node(++id, {}, address, 0, 0, CService{}, "", type, false, 0,
+                       CNodeOptions{.pq_context = context});
+            BOOST_CHECK(node.m_transport->GetInfo().transport_type == TransportProtocolType::PQ_V1);
+            BOOST_CHECK(!node.m_transport->ShouldReconnectV1());
+        }
+    }
+    // Exactly the approved pair, with no trailing inherited seed entries.
+    BOOST_CHECK(seeds.empty());
+}
+
 BOOST_AUTO_TEST_CASE(compulsory_policy_has_no_weakening_override)
 {
     for (const bool enforced : {false, true}) for (const auto chain : CHAINS) {

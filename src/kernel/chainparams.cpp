@@ -159,10 +159,14 @@ public:
         assert(consensus.hashGenesisBlock == uint256{"e10822155d7901d42232ed8a75eff88ab6016a8aac7805d6fa9012ccb952f3e3"});
         assert(genesis.hashMerkleRoot == uint256{"b0c99eda385fbc3314f2e877cb2a563ad9d22d6dd18f80fac9653c2f65a8caa6"});
 
-        // Mainnet starts without DNS or fixed seeds.
-        // Launch nodes use explicit addnode/connect configuration.
+        // Mainnet bootstraps from fixed seeds without DNS seeds.
         vSeeds.clear();
-        vFixedSeeds.clear();
+        vFixedSeeds = {
+            // Malaysia: 187.127.96.11:27777
+            0x01, 0x04, 0xbb, 0x7f, 0x60, 0x0b, 0x6c, 0x81,
+            // US: 2.25.183.215:27777
+            0x01, 0x04, 0x02, 0x19, 0xb7, 0xd7, 0x6c, 0x81,
+        };
 
         base58Prefixes[PUBKEY_ADDRESS] = std::vector<unsigned char>(1,50);
         base58Prefixes[SCRIPT_ADDRESS] = std::vector<unsigned char>(1,63);
