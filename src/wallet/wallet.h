@@ -605,7 +605,7 @@ public:
     bool IsPQGroupPending(const CScript&) const;
     std::vector<CScript> GetPQGroupScripts() const;
     std::optional<mercaweave::Sizes> EstimatePQGroupTransaction(const CTransaction&,
-        const std::vector<CTxOut>&) const;
+        const std::vector<CTxOut>&, const CCoinControl* coin_control = nullptr) const;
 
 
     /**

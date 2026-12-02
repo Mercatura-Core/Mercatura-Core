@@ -39,6 +39,7 @@
 #include <wallet/walletdb.h>
 #include <wallet/spend.h>
 
+#include <algorithm>
 #include <chrono>
 #include <memory>
 #include <stdexcept>
@@ -794,7 +795,9 @@ void WalletTests::mercaweaveReceiveAndSendTests()
     // No fixture capability, injected coins or classical authorization is used.
     const auto standard = wallet->GetNewDestination(OutputType::BECH32M, "qt-mixed-funding");
     const auto change = wallet->GetNewPQGroupDestination("qt-group-change", 0, 1);
-    QVERIFY(standard && change);
+    const auto other_group = wallet->GetNewPQGroupDestination("qt-other-group", 1, 0);
+    QVERIFY(standard && change && other_group);
+    COutPoint other_funding;
     {
         mining::SoloWorkProvider provider{interfaces::MakeMining(test.m_node, false),
             GetScriptForDestination(destination), EncodeDestination(destination), true};
@@ -815,7 +818,8 @@ void WalletTests::mercaweaveReceiveAndSendTests()
     CAmount available{0};
     for (int i = 0; i < 105; ++i) {
         const auto block = test.CreateAndProcessBlock({},
-            GetScriptForDestination(i == 0 || i == 2 ? destination : *standard));
+            GetScriptForDestination(i == 3 ? *other_group : i == 0 || i == 2 ? destination : *standard));
+        if (i == 3) other_funding = COutPoint{block.vtx[0]->GetHash(), 0};
         if (i < 3) {
             funding.emplace_back(block.vtx[0]->GetHash(), 0);
             available += block.vtx[0]->vout[0].nValue;
@@ -964,6 +968,14 @@ void WalletTests::mercaweaveReceiveAndSendTests()
                     QVERIFY(typed_rows > 0);
                     qApp->processEvents();
                     const auto* header = tree->header();
+                    QCOMPARE(header->visualIndex(6), header->visualIndex(1) + 1);
+                    // The minimal backend uses wide fixed glyph metrics. A
+                    // translated label can exceed 900px by itself; size this
+                    // fixture for the three leading columns, independent of
+                    // their actual positions, and retain the visibility checks.
+                    const int leading_width = header->sectionSize(0) + header->sectionSize(1) + header->sectionSize(6);
+                    coins.resize(std::max(width, leading_width + coins.width() - tree->viewport()->width()), 500);
+                    qApp->processEvents();
                     QVERIFY(header->sectionViewportPosition(6) >= 0);
                     QVERIFY(header->sectionViewportPosition(6) + header->sectionSize(6) <= tree->viewport()->width());
                     for (QTreeWidgetItemIterator it(tree); *it; ++it) {
@@ -993,6 +1005,60 @@ void WalletTests::mercaweaveReceiveAndSendTests()
         QVERIFY(control->ListSelected() == selected);
         control->UnSelectAll();
     }
+    // Stale selections cannot keep contributing amounts or fees.
+    control->Select(COutPoint{funding[0].hash, 100000});
+    control->Select(funding[0]);
+    QVERIFY(gui.walletModel->wallet().lockCoin(funding[0], false));
+    CoinControlDialog::updateLabels(*control, gui.walletModel.get(), &gui.sendCoinsDialog);
+    QVERIFY(!control->HasSelected());
+    gui.walletModel->wallet().unlockCoin(funding[0]);
+    const auto previous_mode = control->m_spending_mode;
+    control->m_spending_mode = wallet::PQSpendingMode::AUTOMATIC;
+    // Preview and funding must use the same full-byte estimator for every
+    // native combination, including a second independently authorized group.
+    for (const std::vector<COutPoint>& inputs : {
+            std::vector<COutPoint>{funding[1]}, {funding[0]}, {funding[0], funding[2]},
+            {funding[0], other_funding}, {funding[0], funding[1]},
+            {funding[0], funding[1], funding[2], other_funding}}) {
+        control->UnSelectAll();
+        control->m_allow_other_inputs = false;
+        control->m_feerate = CFeeRate{1};
+        CAmount total{0};
+        for (const auto& input : inputs) {
+            control->Select(input);
+            total += WITH_LOCK(wallet->cs_wallet, return wallet->GetWalletTx(input.hash)->tx->vout[input.n].nValue);
+        }
+        for (const auto& change_dest : {CTxDestination{WitnessV2MercaturaPQ{}}, *change}) {
+            control->destChange = change_dest;
+            CoinControlDialog::payAmounts = {COIN};
+            CoinControlDialog::updateLabels(*control, gui.walletModel.get(), &gui.sendCoinsDialog);
+            const auto funded = wallet::CreateTransaction(*wallet, {{WitnessV2MercaturaPQ{}, COIN, false}}, {}, *control);
+            QVERIFY2(funded.has_value(), funded ? "" : util::ErrorString(funded).original.c_str());
+            const auto bytes = GetTransactionFeeSize(*funded->tx);
+            QCOMPARE(gui.sendCoinsDialog.findChild<QLabel*>("labelCoinControlQuantity")->text(), QString::number(inputs.size()));
+            QCOMPARE(gui.sendCoinsDialog.findChild<QLabel*>("labelCoinControlAmount")->text(), BitcoinUnits::formatWithUnit(BitcoinUnit::BTC, total));
+            QCOMPARE(gui.sendCoinsDialog.findChild<QLabel*>("labelCoinControlBytes")->text().mid(1).toULongLong(), static_cast<qulonglong>(bytes));
+            QCOMPARE(gui.sendCoinsDialog.findChild<QLabel*>("labelCoinControlFee")->text().mid(1), BitcoinUnits::formatWithUnit(BitcoinUnit::BTC, funded->fee));
+            QCOMPARE(funded->fee, control->m_feerate->GetFee(bytes));
+            for (const bool subtract_fee : {false, true}) {
+                const CAmount payment = total - (subtract_fee ? 1 : funded->fee + 1);
+                CoinControlDialog::payAmounts = {payment};
+                CoinControlDialog::fSubtractFeeFromAmount = subtract_fee;
+                CoinControlDialog::updateLabels(*control, gui.walletModel.get(), &gui.sendCoinsDialog);
+                const auto suppressed = wallet::CreateTransaction(*wallet, {{WitnessV2MercaturaPQ{}, payment, subtract_fee}}, {}, *control);
+                QVERIFY(suppressed.has_value());
+                QVERIFY(!suppressed->change_pos);
+                QCOMPARE(gui.sendCoinsDialog.findChild<QLabel*>("labelCoinControlBytes")->text().mid(1).toULongLong(), static_cast<qulonglong>(GetTransactionFeeSize(*suppressed->tx)));
+                QCOMPARE(gui.sendCoinsDialog.findChild<QLabel*>("labelCoinControlFee")->text().mid(1), BitcoinUnits::formatWithUnit(BitcoinUnit::BTC, suppressed->fee));
+            }
+            CoinControlDialog::fSubtractFeeFromAmount = false;
+        }
+    }
+    control->UnSelectAll();
+    control->m_feerate.reset();
+    control->m_spending_mode = previous_mode;
+    CoinControlDialog::payAmounts.clear();
+    control->destChange = CNoDestination{};
     control->Select(funding[0]);
     CoinControlDialog::updateLabels(*control, gui.walletModel.get(), &gui.sendCoinsDialog);
     QVERIFY(control->IsSelected(funding[0]));
@@ -1022,6 +1088,9 @@ void WalletTests::mercaweaveReceiveAndSendTests()
         sent = recorded->tx;
     }
     QCOMPARE(sent->vin.size(), size_t{3});
+    control->Select(funding[0]);
+    CoinControlDialog::updateLabels(*control, gui.walletModel.get(), &gui.sendCoinsDialog);
+    QVERIFY(!control->IsSelected(funding[0]));
     QCOMPARE(estimated_bytes, static_cast<qulonglong>(GetTransactionFeeSize(*sent)));
     int anchors{0}, followers{0};
     bool native_input{false}, grouped_change{false};

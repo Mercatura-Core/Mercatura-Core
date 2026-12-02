@@ -10,6 +10,7 @@
 #include <interfaces/handler.h>
 #include <node/types.h>
 #include <policy/fees/block_policy_estimator.h>
+#include <policy/policy.h>
 #include <primitives/transaction.h>
 #include <rpc/server.h>
 #include <scheduler.h>
@@ -117,6 +118,7 @@ WalletTxOut MakeWalletTxOut(const CWallet& wallet,
     result.time = wtx.GetTxTime();
     result.depth_in_main_chain = depth;
     result.is_spent = wallet.IsSpent(COutPoint(wtx.GetHash(), n));
+    result.is_immature = wallet.IsTxImmatureCoinBase(wtx);
     return result;
 }
 
@@ -487,23 +489,30 @@ public:
             auto it = m_wallet->mapWallet.find(output.hash);
             if (it != m_wallet->mapWallet.end()) {
                 int depth = m_wallet->GetTxDepthInMainChain(it->second);
-                if (depth >= 0) {
+                if (depth >= 0 && !it->second.isAbandoned() && output.n < it->second.tx->vout.size()) {
                     result.back() = MakeWalletTxOut(*m_wallet, it->second, output.n, depth);
                 }
             }
         }
         return result;
     }
-    std::optional<int64_t> estimateMercaWeaveFeeSize(const CTransaction& tx, const std::vector<CTxOut>& spent) override
+    std::optional<int64_t> estimateSignedFeeSize(const CTransaction& tx, const std::vector<CTxOut>& spent) override
     {
         // Match the existing local grouped coordinator budget before building
         // dummy witnesses. This is a UI preview limit, not a consensus rule.
         if (tx.vin.size() > mercaweave::MAX_INPUTS || tx.vout.size() > mercaweave::MAX_INPUTS) return {};
         LOCK(m_wallet->cs_wallet);
-        if (const auto sizes = m_wallet->EstimatePQGroupTransaction(tx, spent)) {
-            return static_cast<int64_t>(sizes->fee_bytes);
-        }
+        const auto sizes = CalculateMaximumSignedTxSize(tx, m_wallet.get(), spent);
+        if (sizes.vsize >= 0) return sizes.vsize;
         return {};
+    }
+    CAmount getMinimumChange(const CTxOut& output) override
+    {
+        LOCK(m_wallet->cs_wallet);
+        const auto rate = GetDiscardRate(*m_wallet);
+        const int size = CalculateMaximumSignedInputSize(output, m_wallet.get(), nullptr);
+        return std::max(rate.GetFee(size < 0 ? DUMMY_NESTED_P2WPKH_INPUT_SIZE : size) + 1,
+                        GetDustThreshold(output, rate));
     }
     CAmount getRequiredFee(unsigned int tx_bytes) override { return GetRequiredFee(*m_wallet, tx_bytes); }
     CAmount getMinimumFee(unsigned int tx_bytes,

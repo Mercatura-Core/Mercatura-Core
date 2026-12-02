@@ -12,13 +12,8 @@
 #include <qt/platformstyle.h>
 #include <qt/walletmodel.h>
 
-#include <interfaces/node.h>
 #include <key_io.h>
-#include <policy/policy.h>
 #include <wallet/coincontrol.h>
-#include <wallet/coinselection.h>
-#include <wallet/spend.h>
-#include <wallet/wallet.h>
 
 #include <limits>
 
@@ -409,30 +404,26 @@ void CoinControlDialog::updateLabels(CCoinControl& m_coin_control, WalletModel *
     CAmount nAfterFee           = 0;
     CAmount nChange             = 0;
     unsigned int nBytes         = 0;
-    unsigned int nBytesInputs   = 0;
     unsigned int nQuantity      = 0;
-    unsigned int nWitnessStackCountsIncluded = 0;
-    bool fWitness               = false;
-    CMutableTransaction grouped_model;
+    CMutableTransaction estimate_model;
     std::vector<CTxOut> selected_outputs;
-    std::vector<COutPoint> grouped_inputs;
-    std::optional<unsigned int> grouped_fee_size;
-    bool grouped_estimate_unavailable{false};
-    unsigned int change_output_bytes{34};
+    const CScript change_script = std::holds_alternative<CNoDestination>(m_coin_control.destChange)
+        ? GetScriptForDestination(WitnessV2MercaturaPQ{})
+        : GetScriptForDestination(m_coin_control.destChange);
+    const CTxOut change_output{0, change_script};
 
     auto vCoinControl{m_coin_control.ListSelected()};
 
     size_t i = 0;
     for (const auto& out : model->wallet().getCoins(vCoinControl)) {
-        // unselect already spent, very unlikely scenario, this could happen
-        // when selected are spent elsewhere, like rpc or another computer
+        // A selection can become unavailable after a lock, spend or reorg.
         const COutPoint& outpt = vCoinControl[i++];
-        if (out.depth_in_main_chain < 0 || out.is_spent)
+        if (out.depth_in_main_chain < 0 || out.is_spent || out.is_immature || model->wallet().isLockedCoin(outpt))
         {
             m_coin_control.UnSelect(outpt);
             continue;
         }
-        grouped_model.vin.emplace_back(outpt);
+        estimate_model.vin.emplace_back(outpt);
         selected_outputs.push_back(out.txout);
 
         // Quantity
@@ -440,100 +431,23 @@ void CoinControlDialog::updateLabels(CCoinControl& m_coin_control, WalletModel *
 
         // Amount
         nAmount += out.txout.nValue;
-
-        // Bytes
-        CTxDestination address;
-        int witnessversion = 0;
-        std::vector<unsigned char> witnessprogram;
-        if (out.txout.scriptPubKey.IsWitnessProgram(witnessversion, witnessprogram))
-        {
-            if (witnessversion == 2 && witnessprogram.size() == 32) {
-                // Mercatura PQ Authorization v1 uses native witness-v2 with
-                // a 32-byte program. Fees count the complete serialized PQ
-                // input with no witness discount, so reuse the authoritative
-                // wallet estimator rather than the inherited SegWit estimate.
-                const int pq_input_size{
-                    wallet::CalculateMaximumSignedInputSize(
-                        out.txout,
-                        outpt,
-                        /*pwallet=*/nullptr,
-                        /*can_grind_r=*/false,
-                        /*coin_control=*/nullptr)
-                };
-                if (pq_input_size < 0) {
-                    throw std::runtime_error("Unable to estimate Mercatura PQ input size");
-                }
-                nBytesInputs += static_cast<unsigned int>(pq_input_size);
-
-                // The shared PQ fee-size estimate already contains this
-                // input's serialized witness-stack-count byte.
-                ++nWitnessStackCountsIncluded;
-            } else if (witnessversion == 3) {
-                // Grouped inputs share an anchor. Estimate the entire selected
-                // transaction below instead of charging a signature per input.
-                grouped_inputs.push_back(outpt);
-            } else {
-                // add input skeleton bytes (outpoint, scriptSig size, nSequence)
-                nBytesInputs += (32 + 4 + 1 + 4);
-
-                if (witnessversion == 0) { // P2WPKH
-                    // 1 WU (witness item count) + 72 WU (ECDSA signature with len byte) + 34 WU (pubkey with len byte)
-                    nBytesInputs += 107 / WITNESS_SCALE_FACTOR;
-                } else if (witnessversion == 1) { // P2TR key-path spend
-                    // 1 WU (witness item count) + 65 WU (Schnorr signature with len byte)
-                    nBytesInputs += 66 / WITNESS_SCALE_FACTOR;
-                } else {
-                    // Undefined future witness versions remain unsupported.
-                    throw std::runtime_error("Trying to spend future segwit version script");
-                }
-            }
-            fWitness = true;
-        }
-        else if(ExtractDestination(out.txout.scriptPubKey, address))
-        {
-            CPubKey pubkey;
-            PKHash* pkhash = std::get_if<PKHash>(&address);
-            if (pkhash && model->wallet().getPubKey(out.txout.scriptPubKey, ToKeyID(*pkhash), pubkey))
-            {
-                nBytesInputs += (pubkey.IsCompressed() ? 148 : 180);
-            }
-            else
-                nBytesInputs += 148; // in all error cases, simply assume 148 here
-        }
-        else nBytesInputs += 148;
     }
 
-    if (!grouped_inputs.empty()) {
-        // Native v2/v3 recipient and change programs both serialize to 43-byte
-        // outputs. As in the existing labels, assume one change output; the
-        // final wallet funding calculation remains authoritative.
-        const CScript output_script{CScript{} << OP_2 << std::vector<unsigned char>(32)};
-        const size_t recipients = payAmounts.empty() ? 1 : static_cast<size_t>(payAmounts.size());
-        grouped_model.vout.assign(recipients + 1, CTxOut{0, output_script});
-        const auto size = model->wallet().estimateMercaWeaveFeeSize(CTransaction{grouped_model}, selected_outputs);
-        if (!size || *size <= 0 || *size > std::numeric_limits<unsigned int>::max()) {
-            grouped_estimate_unavailable = true;
-        } else {
-            grouped_fee_size = static_cast<unsigned int>(*size);
-            change_output_bytes = static_cast<unsigned int>(GetSerializeSize(grouped_model.vout.back()));
-        }
-    }
+    // Native recipients use 32-byte v2/v3 programs. Until recipients are
+    // prepared, assume one native recipient and one change output.
+    const size_t recipients = payAmounts.empty() ? 1 : static_cast<size_t>(payAmounts.size());
+    estimate_model.vout.assign(recipients, CTxOut{0, GetScriptForDestination(WitnessV2MercaturaPQ{})});
+    estimate_model.vout.push_back(change_output);
+    const unsigned int change_output_bytes = GetSerializeSize(change_output) +
+        GetSizeOfCompactSize(recipients + 1) - GetSizeOfCompactSize(recipients);
+    const auto size = model->wallet().estimateSignedFeeSize(CTransaction{estimate_model}, selected_outputs);
+
+    const bool estimate_unavailable = nQuantity > 0 && (!size || *size <= 0 || *size > std::numeric_limits<unsigned int>::max());
 
     // calculation
-    if (nQuantity > 0 && !grouped_estimate_unavailable)
+    if (nQuantity > 0 && !estimate_unavailable)
     {
-        // Bytes
-        nBytes = grouped_fee_size.value_or(nBytesInputs + ((CoinControlDialog::payAmounts.size() > 0 ? CoinControlDialog::payAmounts.size() + 1 : 2) * 34) + 10); // always assume +1 output for change here
-        if (fWitness && !grouped_fee_size)
-        {
-            // there is some fudging in these numbers related to the actual virtual transaction size calculation that will keep this estimate from being exact.
-            // Usually, the result will be an overestimate within a couple of Mercatura base units so that the confirmation dialog ends up displaying a slightly smaller fee.
-            // also, the witness stack size value is a variable sized integer. usually, the number of stack items will be well under the single byte var int limit.
-            nBytes += 2; // account for the serialized marker and flag bytes
-            // Every input in a witness transaction has a serialized witness
-            // stack count. Mercatura PQ input fee size already includes its own.
-            nBytes += nQuantity - nWitnessStackCountsIncluded;
-        }
+        nBytes = static_cast<unsigned int>(*size);
 
         // in the subtract fee from amount case, we can tell if zero change already and subtract the bytes, so that fee calculation afterwards is accurate
         if (CoinControlDialog::fSubtractFeeFromAmount)
@@ -550,15 +464,16 @@ void CoinControlDialog::updateLabels(CCoinControl& m_coin_control, WalletModel *
                 nChange -= nPayFee;
 
             if (nChange > 0) {
-                // Assumes a p2pkh script size
-                CTxOut txout(nChange, grouped_fee_size ? grouped_model.vout.back().scriptPubKey : CScript() << std::vector<unsigned char>(24, 0));
-                // Never create dust outputs; if we would, just add the dust to the fee.
-                if (IsDust(txout, model->node().getDustRelayFee()))
+                // Match funding: discard uneconomic change as well as dust.
+                if (nChange < model->wallet().getMinimumChange(change_output))
                 {
-                    nPayFee += nChange;
+                    if (CoinControlDialog::fSubtractFeeFromAmount) {
+                        nBytes -= change_output_bytes;
+                        nPayFee = model->wallet().getMinimumFee(nBytes, m_coin_control, /*returned_target=*/nullptr, /*reason=*/nullptr);
+                    } else {
+                        nPayFee += nChange;
+                    }
                     nChange = 0;
-                    if (CoinControlDialog::fSubtractFeeFromAmount)
-                        nBytes -= change_output_bytes; // we didn't detect lack of change above
                 }
             }
 
@@ -593,7 +508,7 @@ void CoinControlDialog::updateLabels(CCoinControl& m_coin_control, WalletModel *
     l4->setText(BitcoinUnits::formatWithUnit(nDisplayUnit, nAfterFee));      // After Fee
     l5->setText(((nBytes > 0) ? ASYMP_UTF8 : "") + QString::number(nBytes));        // Bytes
     l8->setText(BitcoinUnits::formatWithUnit(nDisplayUnit, nChange));        // Change
-    if (grouped_estimate_unavailable) {
+    if (estimate_unavailable) {
         l5->setText(tr("Unavailable"));
         for (auto* value : {l3, l4, l8}) value->setText(tr("Calculated when funding"));
     }
@@ -605,15 +520,10 @@ void CoinControlDialog::updateLabels(CCoinControl& m_coin_control, WalletModel *
             l8->setText(ASYMP_UTF8 + l8->text());
     }
 
-    // How many Mercatura base units the estimated fee can vary per byte we guess wrong
-    double dFeeVary = (nBytes != 0) ? (double)nPayFee / nBytes : 0;
-
-    QString toolTip4 = grouped_estimate_unavailable
-        ? tr("An authenticated aggregate preview is unavailable. Selected inputs are unchanged. Send confirmation uses the actual funded transaction fee.")
-        : (!grouped_inputs.empty()
-            ? tr("Approximate full serialized bytes for the selected groups, assuming native PQ recipient and change outputs. Send confirmation uses the actual funded transaction fee.")
-            : tr("Can vary +/- %1 cent(s) per input.").arg(dFeeVary));
-    if (!grouped_inputs.empty()) l5->setToolTip(toolTip4);
+    const QString toolTip4 = estimate_unavailable
+        ? tr("An authenticated preview is unavailable. Selected inputs are unchanged. Send confirmation uses the actual funded transaction fee.")
+        : tr("Approximate full serialized bytes for the selected inputs, assuming native PQ recipients and the configured change output. Send confirmation uses the actual funded transaction fee.");
+    l5->setToolTip(toolTip4);
 
     l3->setToolTip(toolTip4);
     l4->setToolTip(toolTip4);
@@ -626,7 +536,7 @@ void CoinControlDialog::updateLabels(CCoinControl& m_coin_control, WalletModel *
     // Insufficient funds
     QLabel *label = dialog->findChild<QLabel *>("labelCoinControlInsuffFunds");
     if (label)
-        label->setVisible(!grouped_estimate_unavailable && nChange < 0);
+        label->setVisible(!estimate_unavailable && nChange < 0);
 }
 
 void CoinControlDialog::changeEvent(QEvent* e)

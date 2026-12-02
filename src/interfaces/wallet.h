@@ -252,8 +252,11 @@ public:
     //! Return wallet transaction output information.
     virtual std::vector<WalletTxOut> getCoins(const std::vector<COutPoint>& outputs) = 0;
 
-    //! Full serialized fee bytes for an activated, wallet-owned grouped input selection.
-    virtual std::optional<int64_t> estimateMercaWeaveFeeSize(const CTransaction&, const std::vector<CTxOut>&) { return {}; }
+    //! Maximum signed full-byte fee size for the selected transaction.
+    virtual std::optional<int64_t> estimateSignedFeeSize(const CTransaction&, const std::vector<CTxOut>&) { return {}; }
+
+    //! Smallest viable change, using the wallet discard and dust policy.
+    virtual CAmount getMinimumChange(const CTxOut&) = 0;
 
     //! Get required fee.
     virtual CAmount getRequiredFee(unsigned int tx_bytes) = 0;
@@ -431,6 +434,7 @@ struct WalletTxOut
     int64_t time;
     int depth_in_main_chain = -1;
     bool is_spent = false;
+    bool is_immature = false;
 };
 
 //! Migrated wallet info

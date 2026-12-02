@@ -1,6 +1,7 @@
 // Copyright (c) 2026 The Mercatura Core developers
 // Distributed under the MIT software license, see the accompanying file COPYING.
 #include <wallet/pqgroup.h>
+#include <wallet/coincontrol.h>
 #include <wallet/wallet.h>
 #include <wallet/walletdb.h>
 #include <chainparams.h>
@@ -203,7 +204,7 @@ std::vector<CScript> CWallet::GetPQGroupScripts() const
     return result;
 }
 std::optional<mercaweave::Sizes> CWallet::EstimatePQGroupTransaction(
-    const CTransaction& tx, const std::vector<CTxOut>& spent) const
+    const CTransaction& tx, const std::vector<CTxOut>& spent, const CCoinControl* coin_control) const
 {
     LOCK(cs_wallet);
     if (!PQGroupExecution() || tx.vin.size() != spent.size()) return {};
@@ -227,7 +228,23 @@ std::optional<mercaweave::Sizes> CWallet::EstimatePQGroupTransaction(
         else return {};
     }
     if (!grouped) return {};
-    try { mercaweave::Reconstruct(model,spent); return mercaweave::Measure(model); }
+    try {
+        mercaweave::Reconstruct(model,spent);
+        auto sizes = mercaweave::Measure(model);
+        if (coin_control) {
+            for (const auto& input : model.vin) {
+                if (const auto weight = coin_control->GetInputWeight(input.prevout)) {
+                    const int64_t base = GetSerializeSize(input);
+                    const int64_t witness = GetSerializeSize(input.scriptWitness.stack);
+                    // Keep the known native satisfaction as a floor. An override
+                    // has no byte/witness split, so budget it as full fee bytes.
+                    sizes.fee_bytes += std::max<int64_t>(0, *weight - base - witness);
+                    sizes.weight += std::max<int64_t>(0, *weight - base * WITNESS_SCALE_FACTOR - witness);
+                }
+            }
+        }
+        return sizes;
+    }
     catch (const mercaweave::Failure&) { return {}; }
 }
 } // namespace wallet

@@ -301,7 +301,7 @@ static std::optional<int64_t> GetSignedTxinFeeSize(const CWallet* wallet, const 
 // txouts needs to be in the order of tx.vin
 TxSize CalculateMaximumSignedTxSize(const CTransaction &tx, const CWallet *wallet, const std::vector<CTxOut>& txouts, const CCoinControl* coin_control)
 {
-    if (const auto grouped = wallet->EstimatePQGroupTransaction(tx,txouts))
+    if (const auto grouped = wallet->EstimatePQGroupTransaction(tx, txouts, coin_control))
         return TxSize{static_cast<int64_t>(grouped->fee_bytes),static_cast<int64_t>(grouped->weight)};
     // version + nLockTime + input count + output count
     const int64_t base_size{
@@ -461,11 +461,17 @@ util::Result<CoinsResult> FetchSelectedInputs(const CWallet& wallet, const CCoin
     const bool can_grind_r = wallet.CanGrindR();
     std::map<COutPoint, CAmount> map_of_bump_fees = wallet.chain().calculateIndividualBumpFees(coin_control.ListSelected(), coin_selection_params.m_effective_feerate);
     CAmount input_fees{0};
+    CMutableTransaction model;
+    // Group reconstruction requires an output; remove its cost below.
+    model.vout.emplace_back(0, CScript{});
+    std::vector<CTxOut> spent;
+    bool weight_overridden{false};
     for (const COutPoint& outpoint : coin_control.ListSelected()) {
         // CoinControl overrides are BIP141 weight units. Preserve that value
         // for transaction-weight limits. Without the original witness/non-witness
         // split, also use it as a conservative Mercatura fee-size upper bound.
         const auto weight_override = coin_control.GetInputWeight(outpoint);
+        weight_overridden |= weight_override.has_value();
         int64_t input_weight = weight_override.value_or(-1);
         int64_t input_bytes = weight_override.value_or(-1);
         CTxOut txout;
@@ -478,6 +484,9 @@ util::Result<CoinsResult> FetchSelectedInputs(const CWallet& wallet, const CCoin
                 input_weight = CalculateMaximumSignedInputWeight(txout, &wallet, &coin_control);
             }
             const CWalletTx& parent_tx = txo->GetWalletTx();
+            if (wallet.IsTxImmatureCoinBase(parent_tx) || wallet.GetTxDepthInMainChain(parent_tx) < 0 || parent_tx.isAbandoned()) {
+                return util::Error{_("Selected input is not available for spending")};
+            }
             if (wallet.GetTxDepthInMainChain(parent_tx) == 0) {
                 if (parent_tx.tx->version == TRUC_VERSION && coin_control.m_version != TRUC_VERSION) {
                     return util::Error{strprintf(_("Can't spend unconfirmed version 3 pre-selected input with a version %d tx"), coin_control.m_version)};
@@ -526,6 +535,37 @@ util::Result<CoinsResult> FetchSelectedInputs(const CWallet& wallet, const CCoin
         input_fees = *total;
         output.ApplyBumpFee(bump->second);
         result.Add(OutputType::UNKNOWN, output);
+        model.vin.emplace_back(outpoint);
+        spent.push_back(txout);
+    }
+    // Preset inputs are always spent together. Charge their shared group
+    // authorizations once, retaining standalone sizes/weights as conservative
+    // bounds for selection limits and any later automatic supplementation.
+    if (!weight_overridden) {
+        const auto sizes = CalculateMaximumSignedTxSize(CTransaction{model}, &wallet, spent, &coin_control);
+        if (sizes.vsize >= 0) {
+            // Charge the entire transaction once, then deduct the header and
+            // recipient fees already included in the selection target. Rounding
+            // each input independently can reject sufficient selections too.
+            const auto header_size = GetSerializeSize(TX_NO_WITNESS(CTransaction{CMutableTransaction{}})) + GetSerializeSize(model.vout.front()) + 2;
+            const auto& rate = coin_selection_params.m_effective_feerate;
+            const CAmount aggregate_fee = rate.GetFee(sizes.vsize + coin_selection_params.tx_noinputs_size - header_size)
+                - rate.GetFee(coin_selection_params.tx_noinputs_size);
+            auto outputs = result.All();
+            CAmount standalone_fees{0};
+            for (const auto& output : outputs) standalone_fees += output.GetFee() - output.ancestor_bump_fees;
+            CAmount discount = std::max<CAmount>(0, standalone_fees - aggregate_fee);
+            result = CoinsResult{};
+            for (const auto& output : outputs) {
+                const CAmount fee = output.GetFee() - output.ancestor_bump_fees;
+                const CAmount reduction = std::min(discount, fee);
+                COutput adjusted(output.outpoint, output.txout, output.depth, output.input_bytes,
+                    output.solvable, output.safe, output.time, output.from_me, fee - reduction, output.input_weight);
+                adjusted.ApplyBumpFee(output.ancestor_bump_fees);
+                result.Add(OutputType::UNKNOWN, adjusted);
+                discount -= reduction;
+            }
+        }
     }
     return result;
 }
@@ -1090,6 +1130,14 @@ util::Result<SelectionResult> SelectCoins(const CWallet& wallet, CoinsResult& av
         return result;
     }
 
+    // Preset aggregate fees include their input-count CompactSize. Supplementing
+    // can grow it; standalone automatic input fees do not cover that growth.
+    if (!pre_set_inputs.coins.empty() && !coin_selection_params.m_subtract_fee_outputs) {
+        const auto count_growth = GetSizeOfCompactSize(pre_set_inputs.Size() + available_coins.Size()) -
+            GetSizeOfCompactSize(pre_set_inputs.Size());
+        selection_target += coin_selection_params.m_effective_feerate.GetFee(count_growth);
+    }
+
     // Return early if we cannot cover the target with the wallet's UTXO.
     // We use the total effective value if we are not subtracting fee from outputs and 'available_coins' contains the data.
     CAmount available_coins_total_amount = available_coins.GetAppropriateTotal(coin_selection_params.m_subtract_fee_outputs).value_or(0);
@@ -1403,7 +1451,8 @@ static util::Result<CreatedTransactionResult> CreateTransactionInternal(
         CHECK_NONFATAL(IsValidDestination(dest) != scriptChange.empty());
     }
     CTxOut change_prototype_txout(0, scriptChange);
-    coin_selection_params.change_output_size = GetSerializeSize(change_prototype_txout);
+    coin_selection_params.change_output_size = GetSerializeSize(change_prototype_txout) +
+        GetSizeOfCompactSize(vecSend.size() + 1) - GetSizeOfCompactSize(vecSend.size());
 
     // Get size of spending the change output
     int change_spend_size = CalculateMaximumSignedInputSize(change_prototype_txout, &wallet, /*coin_control=*/nullptr);

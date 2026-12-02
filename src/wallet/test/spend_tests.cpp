@@ -5,6 +5,7 @@
 #include <consensus/amount.h>
 #include <key.h>
 #include <policy/fees/block_policy_estimator.h>
+#include <policy/policy.h>
 #include <psbt.h>
 #include <script/solver.h>
 #include <validation.h>
@@ -19,6 +20,63 @@
 
 namespace wallet {
 BOOST_FIXTURE_TEST_SUITE(spend_tests, WalletTestingSetup)
+
+BOOST_AUTO_TEST_CASE(preset_supplementation_input_count_growth)
+{
+    FastRandomContext rng;
+    CoinSelectionParams params{rng};
+    params.m_effective_feerate = CFeeRate{1000};
+    params.m_long_term_feerate = CFeeRate{1000};
+    params.min_viable_change = 1;
+    CCoinControl control;
+    control.m_allow_other_inputs = true;
+    for (const unsigned int count : {251, 252, 253}) {
+        CoinsResult preset;
+        for (unsigned int i = 0; i < count; ++i) {
+            // Model discounted group members while retaining their full weights.
+            preset.Add(OutputType::UNKNOWN, COutput{COutPoint{Txid{}, i}, CTxOut{10000, CScript{}},
+                144, 80, true, true, 0, false, CAmount{80}, 244});
+        }
+        for (const bool subtract_fee : {false, true}) {
+            params.m_subtract_fee_outputs = subtract_fee;
+            const CAmount target = *preset.GetAppropriateTotal(subtract_fee) + 100;
+            for (const CAmount extra : {0, 2}) {
+                CoinsResult available;
+                available.Add(OutputType::UNKNOWN, COutput{COutPoint{Txid{}, count},
+                    CTxOut{100 + (subtract_fee ? 0 : 5309) + extra, CScript{}},
+                    144, 5309, true, true, 0, false, params.m_effective_feerate, 5432});
+                LOCK(m_wallet.cs_wallet);
+                const auto result = SelectCoins(m_wallet, available, preset, target, control, params);
+                const bool needs_growth = count == 252 && !subtract_fee;
+                BOOST_CHECK_EQUAL(result.has_value(), !needs_growth || extra == 2);
+                if (result) {
+                    BOOST_CHECK_EQUAL(result->GetInputSet().size(), count + 1);
+                    BOOST_CHECK_EQUAL(result->GetTarget(), target + (needs_growth ? 2 : 0));
+                }
+            }
+        }
+    }
+}
+
+BOOST_AUTO_TEST_CASE(native_fee_size_compactsize_boundaries)
+{
+    const CTxOut output{COIN, GetScriptForDestination(WitnessV2MercaturaPQ{})};
+    for (const size_t inputs : {1, 252, 253}) {
+        for (const size_t outputs : {1, 252, 253}) {
+            CMutableTransaction tx;
+            tx.vin.resize(inputs);
+            tx.vout.assign(outputs, output);
+            for (auto& input : tx.vin) {
+                input.scriptWitness.stack = {std::vector<unsigned char>(3309), std::vector<unsigned char>(1952)};
+            }
+            const CTransaction signed_model{tx};
+            for (auto& input : tx.vin) input.scriptWitness.SetNull();
+            const auto estimate = CalculateMaximumSignedTxSize(CTransaction{tx}, &m_wallet, std::vector<CTxOut>(inputs, output));
+            BOOST_CHECK_EQUAL(estimate.vsize, GetTransactionFeeSize(signed_model));
+            BOOST_CHECK_EQUAL(estimate.weight, GetTransactionWeight(signed_model));
+        }
+    }
+}
 
 BOOST_AUTO_TEST_CASE(recipient_totals_respect_monetary_limit)
 {
