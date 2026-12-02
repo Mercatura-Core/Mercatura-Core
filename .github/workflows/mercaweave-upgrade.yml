@@ -3,7 +3,7 @@
 name: MercaWeave upgrade qualification (tests only)
 on:
   push:
-    branches: [integration/mercaweave-v0.1-upgrade]
+    branches: [integration/mercaweave-v0.1-upgrade, v1.0.1]
   pull_request:
     paths: ['src/**', 'test/**', 'cmake/**', 'CMakeLists.txt', 'vcpkg*.json',
             'CMakePresets.json', 'contrib/vcpkg-ports/**', '.github/workflows/mercaweave-upgrade.yml']

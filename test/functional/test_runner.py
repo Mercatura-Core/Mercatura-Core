@@ -155,6 +155,7 @@ MERCATURA_SCRIPTS = [
     'mercatura_testnet_identity.py',
     'mercatura_three_node_pq.py',
     'mercatura_wallet_backup_restore.py',
+    'wallet_mercatura_pq_encryption.py',
     'mercatura_wallet_encryption.py',
     'mercatura_wallet_encryption_persistence.py',
     'mercatura_wallet_historical_recovery.py',
@@ -194,7 +195,6 @@ INHERITED_REFERENCE_SCRIPTS = [
     'feature_assumeutxo.py',
     'wallet_mercatura_pq.py',
     'wallet_mercatura_pq_backup.py',
-    'wallet_mercatura_pq_encryption.py',
     'mempool_updatefromblock.py',
     'mempool_persist.py',
     # vv Tests less than 60s vv

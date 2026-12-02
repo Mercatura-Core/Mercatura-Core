@@ -39,6 +39,13 @@ endif()
 add_test(NAME test_bitcoin-qt
   COMMAND test_bitcoin-qt
 )
+if(ENABLE_WALLET)
+  # Native PQ wallet fixtures can exceed Qt's default five-minute watchdog.
+  set_tests_properties(test_bitcoin-qt PROPERTIES
+    ENVIRONMENT "QTEST_FUNCTION_TIMEOUT=1200000"
+    TIMEOUT 1800
+  )
+endif()
 if(WIN32 AND VCPKG_TARGET_TRIPLET)
   set(plugin_path "$<SHELL_PATH:$<PATH:GET_PARENT_PATH,$<PATH:GET_PARENT_PATH,$<TARGET_PROPERTY:Qt6::QWindowsIntegrationPlugin,LOCATION_$<CONFIG>>>>>")
   set_property(TEST test_bitcoin-qt APPEND PROPERTY
