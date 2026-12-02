@@ -160,13 +160,9 @@ static void QualifyNativeRewards(SoloTestingSetup& fixture)
     automatic.m_feerate = CFeeRate{1};
     automatic.fOverrideFeeRate = true;
     BOOST_CHECK(!CreateTransaction(*wallet, {recipient}, std::nullopt, automatic, true));
-    // Explicit coin control can pre-sign an immature output; ordinary wallet
-    // selection excludes it, and normal node admission must enforce maturity.
-    const auto premature{CreateTransaction(*wallet, {recipient}, std::nullopt, control, true)};
-    BOOST_REQUIRE(premature);
-    std::string premature_error;
-    BOOST_CHECK(!fixture.m_node.chain->broadcastTransaction(premature->tx, COIN, node::TxBroadcast::MEMPOOL_NO_BROADCAST, premature_error));
-    BOOST_CHECK(premature_error.find("bad-txns-premature-spend-of-coinbase") != std::string::npos);
+    // Explicit coin control must also reject immature rewards. Independent
+    // consensus rejection is covered by checktxinputs_invalid_transactions_test.
+    BOOST_CHECK(!CreateTransaction(*wallet, {recipient}, std::nullopt, control, true));
     mine(99, 2);
     BOOST_CHECK_EQUAL(api->getBalances().balance, 0); // Depth 100 remains immature.
     mine(1, 1);
