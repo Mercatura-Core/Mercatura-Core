@@ -104,7 +104,8 @@ jobs:
           contents = app / 'Contents'
           executable = contents / 'MacOS/Mercatura-Qt'
           for relative in ('Info.plist', 'PkgInfo', 'Resources/mercatura.icns',
-                           'Resources/qt.conf', 'PlugIns/platforms/libqcocoa.dylib'):
+                           'Resources/qt.conf', 'PlugIns/platforms/libqcocoa.dylib',
+                           'PlugIns/platforms/libqminimal.dylib'):
               assert (contents / relative).is_file(), f'Missing {relative}'
           assert (contents / 'Frameworks').is_dir()
           assert os.access(executable, os.X_OK)
@@ -143,18 +144,11 @@ jobs:
                       yield command, line.strip().split(' ', 1)[1].rsplit(' (offset ', 1)[0]
 
           commands_by_binary = {binary: list(load_commands(binary)) for binary in binaries}
-          validated = set()
-
-          def validate_dependencies(binary, inherited_rpaths=()):
-              # dyld keeps already loaded images, including cycles, in the process.
-              if binary in validated:
-                  return
-              validated.add(binary)
-              commands = commands_by_binary[binary]
-              # Expand each LC_RPATH relative to its declaring image before passing
-              # it down the loading chain; never borrow paths from unrelated images.
-              rpaths = tuple(expand(name, binary) for cmd, name in commands
-                             if cmd == 'LC_RPATH') + inherited_rpaths
+          # Static closure only: @rpath references must have an exact counterpart
+          # in Frameworks. Do not simulate dyld's load order/run-path stack: Qt
+          # dlopens plugins whose dependencies may already be loaded by the app.
+          # Native startup below verifies actual dyld and Qt plugin resolution.
+          for binary, commands in commands_by_binary.items():
               for cmd, name in commands:
                   if cmd not in ('LC_LOAD_DYLIB', 'LC_LOAD_WEAK_DYLIB',
                                  'LC_REEXPORT_DYLIB', 'LC_LOAD_UPWARD_DYLIB'):
@@ -162,35 +156,98 @@ jobs:
                   if name.startswith(('/System/Library/', '/usr/lib/')):
                       continue
                   if name.startswith('@rpath/'):
-                      candidates = [base / name[len('@rpath/'):] for base in rpaths]
+                      dependency = contents / 'Frameworks' / name[len('@rpath/'):]
                   else:
-                      candidates = [expand(name, binary)]
-                  # Honor search order: an external first match must not be hidden
-                  # by a later bundled file with the same name.
-                  dependency = next((path.resolve() for path in candidates
-                                     if path.is_absolute() and path.is_file()), None)
-                  assert dependency is not None and dependency.is_relative_to(app), (
+                      dependency = expand(name, binary)
+                  assert dependency.is_absolute(), f'Unsupported dependency: {binary}: {name}'
+                  dependency = dependency.resolve()
+                  assert dependency.is_relative_to(app) and dependency.is_file(), (
                       f'Unbundled dependency: {binary}: {name}')
                   assert dependency in commands_by_binary, f'Not a validated Mach-O: {dependency}'
-                  validate_dependencies(dependency, rpaths)
-              print(f'Validated architecture and dependencies: {binary.relative_to(app)}')
-
-          validate_dependencies(executable)
-          main_rpaths = tuple(expand(name, executable)
-                              for cmd, name in commands_by_binary[executable] if cmd == 'LC_RPATH')
-          # Qt dlopens plugins from the application. Walk these before checking
-          # any remaining images, so their dependencies inherit the plugin paths.
-          for binary in binaries:
-              if binary.is_relative_to(contents / 'PlugIns'):
-                  validate_dependencies(binary, main_rpaths)
-          for binary in binaries:
-              validate_dependencies(binary, main_rpaths)
+              print(f'Validated architecture and bundled dependencies: {binary.relative_to(app)}')
           print('Bundle metadata: Mercatura Core 1.0.1')
           PY
           codesign --verify --deep --strict --verbose=2 'package-check/Mercatura Core.app'
           QT_QPA_PLATFORM=minimal 'package-check/Mercatura Core.app/Contents/MacOS/Mercatura-Qt' --version > gui-version.txt
           cat gui-version.txt
           grep -E '^Mercatura Core version v1\.0\.1([[:space:]]|$)' gui-version.txt
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import socket
+          import subprocess
+          import tempfile
+          import time
+          from pathlib import Path
+
+          app = Path('package-check/Mercatura Core.app').resolve()
+          cli = Path('build-macos-release/bin/mercatura-cli').resolve()
+          for platform in ('minimal', 'cocoa'):
+              with tempfile.TemporaryDirectory(prefix=f'mercatura-{platform}-') as temporary:
+                  root = Path(temporary)
+                  datadir = root / 'data'
+                  datadir.mkdir()
+                  # Ignore host Qt/dyld overrides and isolate configuration/settings.
+                  env = {key: value for key, value in os.environ.items()
+                         if not key.startswith(('QT_', 'DYLD_'))}
+                  env.update(HOME=temporary, XDG_CONFIG_HOME=temporary,
+                             QT_QPA_PLATFORM=platform, DYLD_PRINT_LIBRARIES='1',
+                             QT_PLUGIN_PATH=str(app / 'Contents/PlugIns'),
+                             QT_QPA_PLATFORM_PLUGIN_PATH=str(app / 'Contents/PlugIns/platforms'))
+                  with socket.socket() as sock:
+                      sock.bind(('127.0.0.1', 0))
+                      port = sock.getsockname()[1]
+                  options = ['-regtest', f'-datadir={datadir}', f'-rpcport={port}']
+                  rpc = [str(cli), *options, '-rpcconnect=127.0.0.1', '-rpcclienttimeout=2']
+                  debug = datadir / 'regtest/debug.log'
+                  with (root / 'console.log').open('w+') as console:
+                      process = subprocess.Popen(
+                          [str(app / 'Contents/MacOS/Mercatura-Qt'), *options,
+                           '-server=1', '-listen=0', '-networkactive=0', '-dnsseed=0',
+                           '-discover=0', '-natpmp=0', '-disablewallet=1', '-nosettings',
+                           '-splash=0', '-min', '-debug=qt'],
+                          env=env, stdout=console, stderr=subprocess.STDOUT)
+                      try:
+                          deadline = time.monotonic() + 90
+                          while time.monotonic() < deadline:
+                              assert process.poll() is None, f'{platform}: GUI exited early'
+                              log = debug.read_text() if debug.exists() else ''
+                              # This message is emitted in the Qt event loop after
+                              # successful node initialization, beyond --version.
+                              if re.search(r'Initialization result:\s+true', log):
+                                  break
+                              time.sleep(0.5)
+                          else:
+                              raise AssertionError(f'{platform}: GUI startup timed out')
+                          assert f'plugin={platform}' in log, log
+                          console.flush()
+                          console.seek(0)
+                          plugin = str(app / f'Contents/PlugIns/platforms/libq{platform}.dylib')
+                          diagnostics = console.read()
+                          # A runner's Homebrew installation must not mask missing
+                          # bundle libraries. Check the images dyld actually loaded.
+                          loaded = re.findall(r'^dyld(?:\[\d+\])?: (?:<[^>]+> |loaded: )?(/.*)$',
+                                              diagnostics, re.MULTILINE)
+                          assert plugin in loaded, f'Bundled platform plugin not loaded: {plugin}'
+                          for name in loaded:
+                              assert name.startswith(('/System/Library/', '/usr/lib/')) or (
+                                  Path(name).resolve().is_relative_to(app)), f'External runtime image: {name}'
+                          result = subprocess.run([*rpc, 'getblockchaininfo'],
+                                                  capture_output=True, text=True, timeout=5, check=True)
+                          assert json.loads(result.stdout)['chain'] == 'regtest', result.stdout
+                          subprocess.run([*rpc, 'stop'], check=True, timeout=5)
+                          assert process.wait(timeout=30) == 0, f'{platform}: unclean exit'
+                          print(f'Native Qt {platform}: bundled plugin, regtest initialization and shutdown passed')
+                      finally:
+                          if process.poll() is None:
+                              process.kill()
+                              process.wait(timeout=5)
+                          console.seek(0)
+                          print(console.read())
+                          if debug.exists():
+                              print(debug.read_text())
+          PY
           shasum -a 256 "$PACKAGE" > "$PACKAGE.sha256"
           shasum -a 256 -c "$PACKAGE.sha256"
           cat "$PACKAGE.sha256"
