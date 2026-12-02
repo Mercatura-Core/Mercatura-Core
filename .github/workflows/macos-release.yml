@@ -142,11 +142,19 @@ jobs:
                   elif words[:1] in (['name'], ['path']):
                       yield command, line.strip().split(' ', 1)[1].rsplit(' (offset ', 1)[0]
 
-          main_rpaths = [name for cmd, name in load_commands(executable) if cmd == 'LC_RPATH']
-          for binary in binaries:
-              commands = list(load_commands(binary))
-              rpaths = [expand(name, binary) for cmd, name in commands if cmd == 'LC_RPATH']
-              rpaths += [expand(name, executable) for name in main_rpaths]
+          commands_by_binary = {binary: list(load_commands(binary)) for binary in binaries}
+          validated = set()
+
+          def validate_dependencies(binary, inherited_rpaths=()):
+              # dyld keeps already loaded images, including cycles, in the process.
+              if binary in validated:
+                  return
+              validated.add(binary)
+              commands = commands_by_binary[binary]
+              # Expand each LC_RPATH relative to its declaring image before passing
+              # it down the loading chain; never borrow paths from unrelated images.
+              rpaths = tuple(expand(name, binary) for cmd, name in commands
+                             if cmd == 'LC_RPATH') + inherited_rpaths
               for cmd, name in commands:
                   if cmd not in ('LC_LOAD_DYLIB', 'LC_LOAD_WEAK_DYLIB',
                                  'LC_REEXPORT_DYLIB', 'LC_LOAD_UPWARD_DYLIB'):
@@ -157,9 +165,26 @@ jobs:
                       candidates = [base / name[len('@rpath/'):] for base in rpaths]
                   else:
                       candidates = [expand(name, binary)]
-                  assert any(path.is_file() and path.resolve().is_relative_to(app)
-                             for path in candidates), f'Unbundled dependency: {binary}: {name}'
+                  # Honor search order: an external first match must not be hidden
+                  # by a later bundled file with the same name.
+                  dependency = next((path.resolve() for path in candidates
+                                     if path.is_absolute() and path.is_file()), None)
+                  assert dependency is not None and dependency.is_relative_to(app), (
+                      f'Unbundled dependency: {binary}: {name}')
+                  assert dependency in commands_by_binary, f'Not a validated Mach-O: {dependency}'
+                  validate_dependencies(dependency, rpaths)
               print(f'Validated architecture and dependencies: {binary.relative_to(app)}')
+
+          validate_dependencies(executable)
+          main_rpaths = tuple(expand(name, executable)
+                              for cmd, name in commands_by_binary[executable] if cmd == 'LC_RPATH')
+          # Qt dlopens plugins from the application. Walk these before checking
+          # any remaining images, so their dependencies inherit the plugin paths.
+          for binary in binaries:
+              if binary.is_relative_to(contents / 'PlugIns'):
+                  validate_dependencies(binary, main_rpaths)
+          for binary in binaries:
+              validate_dependencies(binary, main_rpaths)
           print('Bundle metadata: Mercatura Core 1.0.1')
           PY
           codesign --verify --deep --strict --verbose=2 'package-check/Mercatura Core.app'
