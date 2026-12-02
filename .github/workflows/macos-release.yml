@@ -104,8 +104,7 @@ jobs:
           contents = app / 'Contents'
           executable = contents / 'MacOS/Mercatura-Qt'
           for relative in ('Info.plist', 'PkgInfo', 'Resources/mercatura.icns',
-                           'Resources/qt.conf', 'PlugIns/platforms/libqcocoa.dylib',
-                           'PlugIns/platforms/libqminimal.dylib'):
+                           'Resources/qt.conf', 'PlugIns/platforms/libqcocoa.dylib'):
               assert (contents / relative).is_file(), f'Missing {relative}'
           assert (contents / 'Frameworks').is_dir()
           assert os.access(executable, os.X_OK)
@@ -168,9 +167,6 @@ jobs:
           print('Bundle metadata: Mercatura Core 1.0.1')
           PY
           codesign --verify --deep --strict --verbose=2 'package-check/Mercatura Core.app'
-          QT_QPA_PLATFORM=minimal 'package-check/Mercatura Core.app/Contents/MacOS/Mercatura-Qt' --version > gui-version.txt
-          cat gui-version.txt
-          grep -E '^Mercatura Core version v1\.0\.1([[:space:]]|$)' gui-version.txt
           python3 - <<'PY'
           import json
           import os
@@ -183,70 +179,70 @@ jobs:
 
           app = Path('package-check/Mercatura Core.app').resolve()
           cli = Path('build-macos-release/bin/mercatura-cli').resolve()
-          for platform in ('minimal', 'cocoa'):
-              with tempfile.TemporaryDirectory(prefix=f'mercatura-{platform}-') as temporary:
-                  root = Path(temporary)
-                  datadir = root / 'data'
-                  datadir.mkdir()
-                  # Ignore host Qt/dyld overrides and isolate configuration/settings.
-                  env = {key: value for key, value in os.environ.items()
-                         if not key.startswith(('QT_', 'DYLD_'))}
-                  env.update(HOME=temporary, XDG_CONFIG_HOME=temporary,
-                             QT_QPA_PLATFORM=platform, DYLD_PRINT_LIBRARIES='1',
-                             QT_PLUGIN_PATH=str(app / 'Contents/PlugIns'),
-                             QT_QPA_PLATFORM_PLUGIN_PATH=str(app / 'Contents/PlugIns/platforms'))
-                  with socket.socket() as sock:
-                      sock.bind(('127.0.0.1', 0))
-                      port = sock.getsockname()[1]
-                  options = ['-regtest', f'-datadir={datadir}', f'-rpcport={port}']
-                  rpc = [str(cli), *options, '-rpcconnect=127.0.0.1', '-rpcclienttimeout=2']
-                  debug = datadir / 'regtest/debug.log'
-                  with (root / 'console.log').open('w+') as console:
-                      process = subprocess.Popen(
-                          [str(app / 'Contents/MacOS/Mercatura-Qt'), *options,
-                           '-server=1', '-listen=0', '-networkactive=0', '-dnsseed=0',
-                           '-discover=0', '-natpmp=0', '-disablewallet=1', '-nosettings',
-                           '-splash=0', '-min', '-debug=qt'],
-                          env=env, stdout=console, stderr=subprocess.STDOUT)
-                      try:
-                          deadline = time.monotonic() + 90
-                          while time.monotonic() < deadline:
-                              assert process.poll() is None, f'{platform}: GUI exited early'
-                              log = debug.read_text() if debug.exists() else ''
-                              # This message is emitted in the Qt event loop after
-                              # successful node initialization, beyond --version.
-                              if re.search(r'Initialization result:\s+true', log):
-                                  break
-                              time.sleep(0.5)
-                          else:
-                              raise AssertionError(f'{platform}: GUI startup timed out')
-                          assert f'plugin={platform}' in log, log
-                          console.flush()
-                          console.seek(0)
-                          plugin = str(app / f'Contents/PlugIns/platforms/libq{platform}.dylib')
-                          diagnostics = console.read()
-                          # A runner's Homebrew installation must not mask missing
-                          # bundle libraries. Check the images dyld actually loaded.
-                          loaded = re.findall(r'^dyld(?:\[\d+\])?: (?:<[^>]+> |loaded: )?(/.*)$',
-                                              diagnostics, re.MULTILINE)
-                          assert plugin in loaded, f'Bundled platform plugin not loaded: {plugin}'
-                          for name in loaded:
-                              assert name.startswith(('/System/Library/', '/usr/lib/')) or (
-                                  Path(name).resolve().is_relative_to(app)), f'External runtime image: {name}'
-                          result = subprocess.run([*rpc, 'getblockchaininfo'],
-                                                  capture_output=True, text=True, timeout=5, check=True)
-                          assert json.loads(result.stdout)['chain'] == 'regtest', result.stdout
-                          subprocess.run([*rpc, 'stop'], check=True, timeout=5)
-                          assert process.wait(timeout=30) == 0, f'{platform}: unclean exit'
-                          print(f'Native Qt {platform}: bundled plugin, regtest initialization and shutdown passed')
-                      finally:
-                          if process.poll() is None:
-                              process.kill()
-                              process.wait(timeout=5)
-                          console.seek(0)
-                          print(console.read())
-                          if debug.exists():
-                              print(debug.read_text())
+          # Application fonts require the native macOS Cocoa platform.
+          with tempfile.TemporaryDirectory(prefix='mercatura-cocoa-') as temporary:
+              root = Path(temporary)
+              datadir = root / 'data'
+              datadir.mkdir()
+              # Ignore host Qt/dyld overrides and isolate configuration/settings.
+              env = {key: value for key, value in os.environ.items()
+                     if not key.startswith(('QT_', 'DYLD_'))}
+              env.update(HOME=temporary, XDG_CONFIG_HOME=temporary,
+                         QT_QPA_PLATFORM='cocoa', DYLD_PRINT_LIBRARIES='1',
+                         QT_PLUGIN_PATH=str(app / 'Contents/PlugIns'),
+                         QT_QPA_PLATFORM_PLUGIN_PATH=str(app / 'Contents/PlugIns/platforms'))
+              with socket.socket() as sock:
+                  sock.bind(('127.0.0.1', 0))
+                  port = sock.getsockname()[1]
+              options = ['-regtest', f'-datadir={datadir}', f'-rpcport={port}']
+              rpc = [str(cli), *options, '-rpcconnect=127.0.0.1', '-rpcclienttimeout=2']
+              debug = datadir / 'regtest/debug.log'
+              with (root / 'console.log').open('w+') as console:
+                  process = subprocess.Popen(
+                      [str(app / 'Contents/MacOS/Mercatura-Qt'), *options,
+                       '-server=1', '-listen=0', '-networkactive=0', '-dnsseed=0',
+                       '-discover=0', '-natpmp=0', '-disablewallet=1', '-nosettings',
+                       '-splash=0', '-min', '-debug=qt'],
+                      env=env, stdout=console, stderr=subprocess.STDOUT)
+                  try:
+                      deadline = time.monotonic() + 90
+                      while time.monotonic() < deadline:
+                          assert process.poll() is None, 'Cocoa GUI exited early'
+                          log = debug.read_text() if debug.exists() else ''
+                          # This message is emitted in the Qt event loop after
+                          # successful node initialization.
+                          if re.search(r'Initialization result:\s+true', log):
+                              break
+                          time.sleep(0.5)
+                      else:
+                          raise AssertionError('Cocoa GUI startup timed out')
+                      assert 'plugin=cocoa' in log, log
+                      console.flush()
+                      console.seek(0)
+                      plugin = str(app / 'Contents/PlugIns/platforms/libqcocoa.dylib')
+                      diagnostics = console.read()
+                      # A runner's Homebrew installation must not mask missing
+                      # bundle libraries. Check the images dyld actually loaded.
+                      loaded = re.findall(r'^dyld(?:\[\d+\])?: (?:<[^>]+> |loaded: )?(/.*)$',
+                                          diagnostics, re.MULTILINE)
+                      assert plugin in loaded, f'Bundled platform plugin not loaded: {plugin}'
+                      for name in loaded:
+                          assert name.startswith(('/System/Library/', '/usr/lib/')) or (
+                              Path(name).resolve().is_relative_to(app)), f'External runtime image: {name}'
+                      result = subprocess.run([*rpc, 'getblockchaininfo'],
+                                              capture_output=True, text=True, timeout=5, check=True)
+                      assert json.loads(result.stdout)['chain'] == 'regtest', result.stdout
+                      subprocess.run([*rpc, 'stop'], check=True, timeout=5)
+                      assert process.wait(timeout=30) == 0, 'Cocoa GUI unclean exit'
+                      print('Native Qt Cocoa: bundled plugin, regtest initialization and shutdown passed')
+                  finally:
+                      if process.poll() is None:
+                          process.kill()
+                          process.wait(timeout=5)
+                      console.seek(0)
+                      print(console.read())
+                      if debug.exists():
+                          print(debug.read_text())
           PY
           shasum -a 256 "$PACKAGE" > "$PACKAGE.sha256"
           shasum -a 256 -c "$PACKAGE.sha256"
