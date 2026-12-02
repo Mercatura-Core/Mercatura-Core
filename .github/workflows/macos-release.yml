@@ -1,27 +1,46 @@
-name: macOS Public Testnet Development Package
+name: macOS v1.0.1 Release Packages
 
 on:
   workflow_dispatch:
-# Manual release candidate build: uploads an artifact; does not publish a GitHub release.
+# Manual packaging only: uploads artifacts; does not publish a release or tags.
+# The same workflow path is registered on the default branch (v1.0.0).
+# Dispatch with ref v1.0.1 to use this configuration.
 permissions:
   contents: read
 
+defaults:
+  run:
+    shell: bash
+
 jobs:
-  macos-arm64-release:
-    name: macOS ARM64 Public Testnet
-    runs-on: macos-15
+  macos-release:
+    name: macOS ${{ matrix.arch }} v1.0.1
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            arch: arm64
+          - runner: macos-15-intel
+            arch: x86_64
+    env:
+      PACKAGE: Mercatura-Core-v1.0.1-macos-${{ matrix.arch }}.zip
+      EXPECTED_ARCH: ${{ matrix.arch }}
 
     steps:
-      - name: Checkout
+      - name: Checkout approved release source
         uses: actions/checkout@v6
         with:
-          ref: b5403534c92401b9a46ac55751de3420f0ff8335
+          ref: f7c7e0ecbda217483e38f9e722eb573b99d6dda1
+          persist-credentials: false
 
-      - name: Verify approved release source and ARM64
+      - name: Verify approved release source and native runner
         run: |
-          test "$(git rev-parse HEAD)" = "b5403534c92401b9a46ac55751de3420f0ff8335"
-          test "$(uname -m)" = "arm64"
+          test "$(git rev-parse HEAD)" = "f7c7e0ecbda217483e38f9e722eb573b99d6dda1"
+          test "$(uname -s)" = "Darwin"
+          test "$(uname -m)" = "$EXPECTED_ARCH"
 
       - name: Install dependencies
         run: |
@@ -32,39 +51,131 @@ jobs:
           cmake -S . -B build-macos-release \
             -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_OSX_ARCHITECTURES="$EXPECTED_ARCH" \
             -DCMAKE_PREFIX_PATH="$(brew --prefix qt@6)" \
-            -DMERCATURA_PUBLIC_TESTNET_RELEASE=ON \
-            -DMERCATURA_REQUIRE_PQ_TESTNET=ON \
+            -DMERCATURA_PUBLIC_TESTNET_RELEASE=OFF \
+            -DMERCATURA_REQUIRE_PQ_TESTNET=OFF \
             -DBUILD_GUI=ON \
+            -DENABLE_WALLET=ON \
+            -DBUILD_DAEMON=ON \
+            -DBUILD_CLI=ON \
+            -DWITH_QRENCODE=ON \
+            -DWITH_CUDA_MINING=OFF \
+            -DWITH_OPENCL_MINING=OFF \
             -DWITH_ZMQ=OFF \
             -DENABLE_IPC=OFF \
-            -DENABLE_WALLET=ON \
             -DBUILD_TESTS=OFF \
+            -DBUILD_GUI_TESTS=OFF \
             -DBUILD_BENCH=OFF \
             -DBUILD_FUZZ_BINARY=OFF
+          # CPU mining is part of bitcoin_node regardless of the GPU options.
 
-      - name: Build Mercatura Core app
+      - name: Build GUI, daemon, CLI and existing app deployment
         run: |
+          # The deploy target alone only builds the GUI, so request all three.
           cmake --build build-macos-release \
-            --target deploy \
+            --target bitcoind bitcoin-cli deploy \
             --parallel 3
 
-      - name: Validate package
+      - name: Verify daemon and CLI architecture and version
         run: |
-          test -f build-macos-release/mercatura-macos-app.zip
+          for binary in build-macos-release/bin/mercaturad build-macos-release/bin/mercatura-cli; do
+            test -x "$binary"
+            file "$binary"
+            test "$(lipo -archs "$binary")" = "$EXPECTED_ARCH"
+            "$binary" --version > binary-version.txt
+            cat binary-version.txt
+            grep -E '^Mercatura Core .*version v1\.0\.1([[:space:]]|$)' binary-version.txt
+          done
 
-          unzip -l build-macos-release/mercatura-macos-app.zip \
-            | grep 'Mercatura Core.app/Contents/MacOS/Mercatura-Qt'
+      - name: Validate deployed archive and bundle
+        run: |
+          mv build-macos-release/mercatura-macos-app.zip "$PACKAGE"
+          unzip -t "$PACKAGE"
+          mkdir package-check
+          unzip -q "$PACKAGE" -d package-check
+          python3 - <<'PY'
+          import os
+          import plistlib
+          import subprocess
+          from pathlib import Path
 
-          shasum -a 256 build-macos-release/mercatura-macos-app.zip
+          app = Path('package-check/Mercatura Core.app').resolve()
+          contents = app / 'Contents'
+          executable = contents / 'MacOS/Mercatura-Qt'
+          for relative in ('Info.plist', 'PkgInfo', 'Resources/mercatura.icns',
+                           'Resources/qt.conf', 'PlugIns/platforms/libqcocoa.dylib'):
+              assert (contents / relative).is_file(), f'Missing {relative}'
+          assert (contents / 'Frameworks').is_dir()
+          assert os.access(executable, os.X_OK)
+          with (contents / 'Info.plist').open('rb') as stream:
+              metadata = plistlib.load(stream)
+          for key in ('CFBundleShortVersionString', 'CFBundleVersion',
+                      'CFBundleGetInfoString', 'MercaturaApplicationVersion'):
+              assert metadata[key] == '1.0.1', (key, metadata[key])
+          assert metadata['CFBundleExecutable'] == executable.name
+          assert metadata['CFBundleIdentifier'] == 'org.mercaturacore.mercatura-qt'
+          assert metadata['CFBundlePackageType'] == 'APPL'
 
-          mv build-macos-release/mercatura-macos-app.zip \
-            Mercatura-Core-v0.1.4-testnet-macos-arm64.zip
+          def output(*args):
+              return subprocess.check_output(args, text=True)
 
-      - name: Upload macOS release candidate
+          binaries = []
+          for path in sorted(app.rglob('*')):
+              if path.is_file() and not path.is_symlink():
+                  if 'Mach-O' in output('file', '-b', str(path)):
+                      assert output('lipo', '-archs', str(path)).strip() == os.environ['EXPECTED_ARCH'], path
+                      binaries.append(path)
+          assert executable in binaries
+
+          def expand(name, binary):
+              return Path(name.replace('@executable_path', str(executable.parent))
+                              .replace('@loader_path', str(binary.parent)))
+
+          def load_commands(binary):
+              # Read load commands, excluding LC_ID_DYLIB (the library's own ID).
+              command = None
+              for line in output('otool', '-l', str(binary)).splitlines():
+                  words = line.split()
+                  if words[:1] == ['cmd']:
+                      command = words[1]
+                  elif words[:1] in (['name'], ['path']):
+                      yield command, line.strip().split(' ', 1)[1].rsplit(' (offset ', 1)[0]
+
+          main_rpaths = [name for cmd, name in load_commands(executable) if cmd == 'LC_RPATH']
+          for binary in binaries:
+              commands = list(load_commands(binary))
+              rpaths = [expand(name, binary) for cmd, name in commands if cmd == 'LC_RPATH']
+              rpaths += [expand(name, executable) for name in main_rpaths]
+              for cmd, name in commands:
+                  if cmd not in ('LC_LOAD_DYLIB', 'LC_LOAD_WEAK_DYLIB',
+                                 'LC_REEXPORT_DYLIB', 'LC_LOAD_UPWARD_DYLIB'):
+                      continue
+                  if name.startswith(('/System/Library/', '/usr/lib/')):
+                      continue
+                  if name.startswith('@rpath/'):
+                      candidates = [base / name[len('@rpath/'):] for base in rpaths]
+                  else:
+                      candidates = [expand(name, binary)]
+                  assert any(path.is_file() and path.resolve().is_relative_to(app)
+                             for path in candidates), f'Unbundled dependency: {binary}: {name}'
+              print(f'Validated architecture and dependencies: {binary.relative_to(app)}')
+          print('Bundle metadata: Mercatura Core 1.0.1')
+          PY
+          codesign --verify --deep --strict --verbose=2 'package-check/Mercatura Core.app'
+          QT_QPA_PLATFORM=minimal 'package-check/Mercatura Core.app/Contents/MacOS/Mercatura-Qt' --version > gui-version.txt
+          cat gui-version.txt
+          grep -E '^Mercatura Core version v1\.0\.1([[:space:]]|$)' gui-version.txt
+          shasum -a 256 "$PACKAGE" > "$PACKAGE.sha256"
+          shasum -a 256 -c "$PACKAGE.sha256"
+          cat "$PACKAGE.sha256"
+
+      - name: Upload macOS release package and checksum
         uses: actions/upload-artifact@v4
         with:
-          name: mercatura-v0.1.4-testnet-macos-arm64
-          path: Mercatura-Core-v0.1.4-testnet-macos-arm64.zip
+          name: Mercatura-Core-v1.0.1-macos-${{ matrix.arch }}
+          path: |
+            Mercatura-Core-v1.0.1-macos-${{ matrix.arch }}.zip
+            Mercatura-Core-v1.0.1-macos-${{ matrix.arch }}.zip.sha256
           if-no-files-found: error
           retention-days: 7
