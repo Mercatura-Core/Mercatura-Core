@@ -752,14 +752,37 @@ class CustodyTest(MercaWeaveTest):
         alice = node.get_wallet_rpc("alice")
         assert_equal(vault.getwalletinfo()["unlocked_until"], 0)
         cold_info = vault.getaddressinfo(known[0])
-        assert not cold_info.get("pq_group_authenticated", False)
+        assert not cold_info["pq_group_authenticated"]
+        assert cold_info["pq_group_authentication_pending"]
+        assert not cold_info["ismine"] and not cold_info["solvable"]
+        foreign_info = vault.getaddressinfo(recipient)
+        assert not foreign_info["ismine"] and not foreign_info["solvable"]
+        foreign_group = vault.getaddressinfo(alice.getnewmercaweaveaddress())
+        assert not foreign_group["pq_group_authentication_pending"]
+        assert not foreign_group["pq_group_authenticated"]
+        assert not foreign_group["ismine"] and not foreign_group["solvable"]
+        assert vault.getaddressinfo(v2)["ismine"]
+        assert vault.getaddressinfo(v2)["solvable"]
+        assert not vault.listunspent(0, 9999999, known)
+        assert_equal(vault.getbalance(), Decimal("2"))
+        assert_raises_rpc_error(-14, "passphrase", vault.walletpassphrase, "wrong-test-password", 30)
+        assert not vault.listunspent(0, 9999999, known)
         vault.walletpassphrase(PASS, 600)
-        vault.rescanblockchain()
+        assert_equal({c["address"] for c in vault.listunspent()}, {v2, *known, late})
+        for address in [*known, late]:
+            info = vault.getaddressinfo(address)
+            assert info["ismine"] and info["solvable"] and info["pq_group_authenticated"]
+            assert not info["pq_group_authentication_pending"]
+        # Fund and sign using previously owned grouped inputs, without a rescan.
+        grouped = [self.coin(vault, a) for a in known]
+        unlocked_funding = self.funding(vault, [self.point(c) for c in grouped], {recipient: Decimal("1")})
+        unlocked_signed, _ = self.finish(vault, unlocked_funding["psbt"])
+        assert node.testmempoolaccept([unlocked_signed])[0]["allowed"]
         assert_equal(vault.getbalance(), expected)
         vault.walletlock()
         assert vault.getaddressinfo(known[0])["pq_group_authenticated"]
         self.record(
-            "encrypted-cold-restart-unlock-rescan-relock",
+            "encrypted-cold-restart-unlock-without-rescan-relock",
             balance=expected,
             cold_group_unauthenticated=True,
             public_ownership_retained_after_authentication=True,
@@ -859,6 +882,10 @@ class CustodyTest(MercaWeaveTest):
             assert not bad.getaddressinfo(known[0]).get("pq_group_authenticated", False)
             self.reject("corrupt-range-cannot-unlock", bad.walletpassphrase, PASS, 600)
             assert_equal(bad.getwalletinfo()["unlocked_until"], 0)
+            info = bad.getaddressinfo(known[0])
+            assert info["pq_group_authentication_pending"]
+            assert not info["ismine"] and not info["solvable"]
+            assert not bad.listunspent(0, 9999999, known)
             self.reject(
                 "corrupt-range-cannot-sign", bad.walletprocesspsbt, funded["psbt"]
             )

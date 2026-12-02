@@ -36,6 +36,7 @@
 #include <validation.h>
 #include <wallet/test/util.h>
 #include <wallet/wallet.h>
+#include <wallet/walletdb.h>
 #include <wallet/spend.h>
 
 #include <chrono>
@@ -826,6 +827,71 @@ void WalletTests::mercaweaveReceiveAndSendTests()
         WITH_LOCK(cs_main, return test.m_node.chainman->ActiveChain().Tip()->GetBlockHash()));
     SyncUpWallet(wallet, m_node);
     gui.walletModel->pollBalanceChanged();
+    // A cold encrypted load must republish existing grouped outputs to the
+    // actual Coin Control model on unlock, without a rescan.
+    const SecureString cold_passphrase{"qt-cold-index-test-passphrase"};
+    {
+        auto cold = std::make_shared<CWallet>(test.m_node.chain.get(), "cold-qt", wallet::DuplicateMockDatabase(wallet->GetDatabase()));
+        bilingual_str error;
+        std::vector<bilingual_str> warnings;
+        QVERIFY(cold->PopulateWalletFromDB(error, warnings) == wallet::DBErrors::LOAD_OK);
+        QVERIFY(cold->EncryptWallet(cold_passphrase));
+        cold = std::make_shared<CWallet>(test.m_node.chain.get(), "cold-qt", wallet::DuplicateMockDatabase(cold->GetDatabase()));
+        QVERIFY(cold->PopulateWalletFromDB(error, warnings) == wallet::DBErrors::LOAD_OK);
+        cold->SetLastBlockProcessed(206, WITH_LOCK(cs_main, return test.m_node.chainman->ActiveChain().Tip()->GetBlockHash()));
+        MiniGUI cold_gui(m_node, style.get());
+        cold_gui.initModelForWallet(m_node, cold, style.get());
+        QVERIFY(cold->IsLocked());
+        QVERIFY(cold_gui.walletModel->wallet().isPQGroupPending(destination));
+        QVERIFY(!cold_gui.walletModel->wallet().isSpendable(destination));
+        auto* cold_control = cold_gui.sendCoinsDialog.getCoinControl();
+        const auto change_text = request.recipient.address;
+        cold_gui.sendCoinsDialog.findChild<QLineEdit*>("lineEditCoinControlChange")->setText(change_text);
+        cold_gui.sendCoinsDialog.findChild<QCheckBox*>("checkBoxCoinControlChange")->setChecked(true);
+        QVERIFY(cold_gui.sendCoinsDialog.findChild<QLabel*>("labelCoinControlChangeLabel")->text().contains("authenticate"));
+        QVERIFY(!IsValidDestination(cold_control->destChange));
+        const auto has_grouped_coin = [&]() {
+            CoinControlDialog coins(*cold_control, cold_gui.walletModel.get(), style.get());
+            auto* tree = coins.findChild<QTreeWidget*>("treeWidget");
+            for (QTreeWidgetItemIterator it(tree); *it; ++it) {
+                if ((*it)->text(6) == "MercaWeave (v3)") return true;
+            }
+            return false;
+        };
+        QVERIFY(!has_grouped_coin());
+        QVERIFY(!cold->Unlock(SecureString{"wrong"}));
+        QVERIFY(!has_grouped_coin());
+        // Proceed directly to Send: unlock must revalidate the pending custom
+        // change without requiring another edit. Cancel the prepared send so
+        // the cloned wallet does not spend the main fixture's inputs.
+        const auto unlock_handler = connect(cold_gui.walletModel.get(), &WalletModel::requireUnlock,
+            &cold_gui.sendCoinsDialog, [&] { QVERIFY(cold->Unlock(cold_passphrase)); });
+        QCOMPARE(SendCoins(*cold, cold_gui.sendCoinsDialog, WitnessV2MercaturaPQ{}, COIN, false, QMessageBox::Cancel), Txid{});
+        disconnect(unlock_handler);
+        QVERIFY(cold_control->destChange == destination);
+        QVERIFY(!cold_gui.sendCoinsDialog.findChild<QLabel*>("labelCoinControlChangeLabel")->text().contains("authenticate"));
+        QVERIFY(!cold_gui.walletModel->wallet().isPQGroupPending(destination));
+        QVERIFY(cold_gui.walletModel->wallet().isSpendable(destination));
+        QVERIFY(has_grouped_coin());
+        // Foreign custom change still requires explicit confirmation.
+        const auto foreign_text = QString::fromStdString(EncodeDestination(WitnessV2MercaturaPQ{}));
+        for (const auto answer : {QMessageBox::Cancel, QMessageBox::Yes}) {
+            bool prompted{false};
+            QTimer::singleShot(0, [&] {
+                auto* question = qobject_cast<QMessageBox*>(QApplication::activeModalWidget());
+                QVERIFY(question);
+                QCOMPARE(question->defaultButton(), question->button(QMessageBox::Cancel));
+                prompted = true;
+                question->button(answer)->click();
+            });
+            QVERIFY(QMetaObject::invokeMethod(&cold_gui.sendCoinsDialog, "coinControlChangeEdited", Q_ARG(QString, foreign_text)));
+            QVERIFY(prompted);
+            QCOMPARE(IsValidDestination(cold_control->destChange), answer == QMessageBox::Yes);
+            if (answer == QMessageBox::Yes) QVERIFY(cold_control->destChange == DecodeDestination(foreign_text.toStdString()));
+        }
+        cold->Lock();
+        QVERIFY(has_grouped_coin());
+    }
     for (const auto mode : {wallet::PQSpendingMode::STANDARD_V2, wallet::PQSpendingMode::MERCAWEAVE_V3}) {
         wallet::CCoinControl policy;
         policy.m_spending_mode = mode;

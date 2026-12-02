@@ -183,6 +183,10 @@ public:
     {
         return m_wallet->SignMessage(message, pkhash, str_sig);
     }
+    bool isPQGroupPending(const CTxDestination& dest) override
+    {
+        return m_wallet->IsPQGroupPending(GetScriptForDestination(dest));
+    }
     bool isSpendable(const CTxDestination& dest) override
     {
         LOCK(m_wallet->cs_wallet);

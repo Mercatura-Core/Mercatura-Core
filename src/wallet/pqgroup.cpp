@@ -45,7 +45,9 @@ util::Result<CTxDestination> CWallet::GetNewPQGroupDestination(
     if (!ExtractDestination(record->Script(m_pq_group_records->genesis), destination)) {
         return util::Error{Untranslated("Invalid grouped PQ destination")};
     }
-    if (purpose != 1) SetAddressBook(destination, label, AddressPurpose::RECEIVE);
+    if (purpose != 1 && !SetAddressBook(destination, label, AddressPurpose::RECEIVE)) {
+        return util::Error{Untranslated("Address issued, but saving its address book entry failed; the address will not be reused")};
+    }
     return destination;
 }
 
@@ -97,7 +99,7 @@ bool CWallet::AuthenticatePQGroups(const CKeyingMaterial& seed)
 {
     AssertLockHeld(cs_wallet);
     if (!m_pq_group_records) return true;
-    m_pq_group_verified = false; m_pq_group_index.clear();
+    decltype(m_pq_group_index) staged_index;
     const auto& records = *m_pq_group_records;
     if ((m_group_execution && records.genesis != m_group_execution->Genesis()) ||
         records.genesis != Network() || !records.StructurallyValid() || seed.size() != 32 ||
@@ -107,10 +109,24 @@ bool CWallet::AuthenticatePQGroups(const CKeyingMaterial& seed)
             const auto& record = records.issued[i];
             if (DeriveRecord(seed,records.genesis,record.account,record.purpose,record.group,record.address) != record)
                 return false;
-            m_pq_group_index.emplace(record.Script(records.genesis),i);
+            staged_index.emplace(record.Script(records.genesis),i);
         }
-    } catch (const mercaweave::Failure&) { m_pq_group_index.clear(); return false; }
+    } catch (const mercaweave::Failure&) { return false; }
+    // Ownership and the output index are published together under cs_wallet.
+    // Retain the previous state if refreshing outputs throws (e.g. allocation).
+    auto previous_txos = m_txos;
+    const bool previously_verified = m_pq_group_verified;
+    m_pq_group_index.swap(staged_index);
     m_pq_group_verified = true;
+    try {
+        RefreshAllTXOs();
+    } catch (...) {
+        // RefreshAllTXOs only inserts; remove any entries added before failure.
+        std::erase_if(m_txos, [&](const auto& entry) { return !previous_txos.contains(entry.first); });
+        m_pq_group_index.swap(staged_index);
+        m_pq_group_verified = previously_verified;
+        throw;
+    }
     MarkDirty();
     return true;
 }
@@ -167,6 +183,15 @@ std::optional<PQGroupRecord> CWallet::GetPQGroupRecord(const CScript& script) co
         (m_group_execution && m_group_execution->Genesis() != m_pq_group_records->genesis)) return {};
     const auto found = m_pq_group_index.find(script);
     return found == m_pq_group_index.end() ? std::nullopt : std::optional{m_pq_group_records->issued[found->second]};
+}
+bool CWallet::IsPQGroupPending(const CScript& script) const
+{
+    LOCK(cs_wallet);
+    if (m_pq_group_verified || !m_pq_group_records) return false;
+    for (const auto& record : m_pq_group_records->issued) {
+        if (record.Script(m_pq_group_records->genesis) == script) return true;
+    }
+    return false;
 }
 std::vector<CScript> CWallet::GetPQGroupScripts() const
 {

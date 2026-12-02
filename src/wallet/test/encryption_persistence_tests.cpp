@@ -421,5 +421,80 @@ BOOST_AUTO_TEST_CASE(initial_encryption_rpc_failure_reporting)
     wallet->Lock();
 }
 
+// Real native activation with disposable SQLite storage; reuse the encryption
+// suite's record-specific fault injection rather than adding production hooks.
+struct AddressBookSetup : TestingSetup {
+    AddressBookSetup() : TestingSetup(ChainType::REGTEST, {.extra_args={"-mercaweaveheight=0"}}) {}
+};
+
+BOOST_FIXTURE_TEST_CASE(address_book_failure_preserves_issuance, AddressBookSetup)
+{
+    for (const bool grouped : {false, true}) {
+        for (const auto& record_type : {DBKeys::PURPOSE, DBKeys::NAME}) {
+            const auto path = m_path_root / fs::u8path(std::string(grouped ? "group-" : "native-") + record_type);
+            auto database = std::make_unique<EncryptionFaultDatabase>(OpenEncryptionDatabase(path));
+            auto& control = database->control;
+            auto wallet = std::make_unique<CWallet>(m_node.chain.get(), "address-book", std::move(database));
+            CTxDestination first_dest, failed, next_dest;
+            {
+                LOCK(wallet->cs_wallet);
+                wallet->SetWalletFlag(WALLET_FLAG_DESCRIPTORS | WALLET_FLAG_BLANK_WALLET | WALLET_FLAG_LAST_HARDENED_XPUB_CACHED);
+                BOOST_REQUIRE(wallet->InitializeMercaturaPQWallet());
+                const auto issue = [&]() { return grouped ? wallet->GetNewPQGroupDestination("receive") : wallet->GetNewDestination(OutputType::BECH32M, "receive"); };
+                const auto first = issue();
+                BOOST_REQUIRE(first);
+                control.fault = EncryptionFault::WRITE;
+                control.record = record_type;
+                BOOST_CHECK(!issue());
+                BOOST_CHECK_EQUAL(control.hits, 1U);
+                const auto scripts = grouped ? wallet->GetPQGroupScripts() : wallet->GetMercaturaPQScriptPubKeys();
+                BOOST_REQUIRE_EQUAL(scripts.size(), 2U);
+                first_dest = *first;
+                for (const auto& script : scripts) {
+                    if (script != GetScriptForDestination(*first)) BOOST_REQUIRE(ExtractDestination(script, failed));
+                }
+                BOOST_CHECK(wallet->IsMine(failed));
+                BOOST_CHECK(!wallet->FindAddressBookEntry(failed));
+                // A failed update must not publish a label that was never saved.
+                control.fault = EncryptionFault::WRITE;
+                BOOST_CHECK(!wallet->SetAddressBook(*first, "unsaved", AddressPurpose::SEND));
+                BOOST_CHECK_EQUAL(wallet->FindAddressBookEntry(*first)->GetLabel(), "receive");
+                BOOST_CHECK(wallet->FindAddressBookEntry(*first)->purpose == AddressPurpose::RECEIVE);
+                // Neither a failure to begin nor a failed commit may publish metadata.
+                control.record.clear();
+                for (const auto fault : {EncryptionFault::BEGIN, EncryptionFault::COMMIT}) {
+                    control.fault = fault;
+                    BOOST_CHECK(!wallet->SetAddressBook(*first, "uncommitted", AddressPurpose::SEND));
+                    BOOST_CHECK_EQUAL(wallet->FindAddressBookEntry(*first)->GetLabel(), "receive");
+                    BOOST_CHECK(wallet->FindAddressBookEntry(*first)->purpose == AddressPurpose::RECEIVE);
+                }
+                auto batch = wallet->GetDatabase().MakeBatch();
+                BOOST_CHECK(!batch->Exists(std::make_pair(DBKeys::PURPOSE, EncodeDestination(failed))));
+                BOOST_CHECK(!batch->Exists(std::make_pair(DBKeys::NAME, EncodeDestination(failed))));
+                const auto next = issue();
+                BOOST_REQUIRE(next);
+                BOOST_CHECK(*next != failed && *next != *first);
+                next_dest = *next;
+            }
+            wallet.reset();
+            // Verify persisted ownership and monotonic issuance after reopening.
+            CWallet reloaded{m_node.chain.get(), "reloaded-address-book", OpenEncryptionDatabase(path)};
+            bilingual_str error;
+            std::vector<bilingual_str> warnings;
+            BOOST_REQUIRE(reloaded.PopulateWalletFromDB(error, warnings) == DBErrors::LOAD_OK);
+            LOCK(reloaded.cs_wallet);
+            BOOST_CHECK(reloaded.IsMine(failed));
+            BOOST_CHECK(!reloaded.FindAddressBookEntry(failed, /*allow_change=*/true));
+            BOOST_REQUIRE(reloaded.FindAddressBookEntry(first_dest));
+            BOOST_CHECK_EQUAL(reloaded.FindAddressBookEntry(first_dest)->GetLabel(), "receive");
+            BOOST_CHECK(reloaded.FindAddressBookEntry(first_dest)->purpose == AddressPurpose::RECEIVE);
+            const auto after_restart = grouped ? reloaded.GetNewPQGroupDestination("receive") : reloaded.GetNewDestination(OutputType::BECH32M, "receive");
+            BOOST_REQUIRE(after_restart);
+            BOOST_CHECK(*after_restart != failed && *after_restart != first_dest && *after_restart != next_dest);
+            BOOST_CHECK(reloaded.IsMine(next_dest));
+        }
+    }
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 } // namespace wallet

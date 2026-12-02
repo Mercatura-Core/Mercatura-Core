@@ -301,6 +301,16 @@ bool SendCoinsDialog::PrepareSendText(QString& question_string, QString& informa
         return false;
     }
 
+    // Unlock may have authenticated a previously pending custom change address.
+    if (ui->checkBoxCoinControlChange->isChecked() && !ui->lineEditCoinControlChange->text().isEmpty() &&
+        !IsValidDestination(m_coin_control->destChange)) {
+        coinControlChangeEdited(ui->lineEditCoinControlChange->text());
+        if (!IsValidDestination(m_coin_control->destChange)) {
+            fNewRecipientAllowed = true;
+            return false;
+        }
+    }
+
     // prepare transaction for getting txFee earlier
     m_current_transaction = std::make_unique<WalletModelTransaction>(recipients);
     WalletModel::SendCoinsReturn prepareStatus;
@@ -1057,7 +1067,9 @@ void SendCoinsDialog::coinControlChangeEdited(const QString& text)
         }
         else // Valid address
         {
-            if (!model->wallet().isSpendable(dest)) {
+            if (model->wallet().isPQGroupPending(dest)) {
+                ui->labelCoinControlChangeLabel->setText(tr("Unlock the wallet to authenticate this change address"));
+            } else if (!model->wallet().isSpendable(dest)) {
                 ui->labelCoinControlChangeLabel->setText(tr("Warning: Unknown change address"));
 
                 // confirmation dialog

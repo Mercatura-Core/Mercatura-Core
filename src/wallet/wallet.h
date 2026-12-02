@@ -601,6 +601,8 @@ public:
     bool MercaWeaveActive() const;
     util::Result<CTxDestination> GetNewPQGroupDestination(const std::string& label, uint32_t account = 0, uint8_t purpose = 0);
     std::optional<PQGroupRecord> GetPQGroupRecord(const CScript&) const;
+    // Recorded public metadata only; never establishes ownership or solvability.
+    bool IsPQGroupPending(const CScript&) const;
     std::vector<CScript> GetPQGroupScripts() const;
     std::optional<mercaweave::Sizes> EstimatePQGroupTransaction(const CTransaction&,
         const std::vector<CTxOut>&) const;

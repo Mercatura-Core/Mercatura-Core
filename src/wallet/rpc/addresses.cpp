@@ -435,6 +435,7 @@ RPCHelpMan getaddressinfo()
                         {RPCResult::Type::BOOL, "solvable", "If we know how to spend coins sent to this address, ignoring the possible lack of private keys."},
                         {RPCResult::Type::BOOL, "mercaweave", /*optional=*/true, "The script is the MercaWeave witness-v3 form; not itself activation or ownership proof."},
                         {RPCResult::Type::BOOL, "mercaweave_active", /*optional=*/true, "Whether consensus currently protects v3 on this network."},
+                        {RPCResult::Type::BOOL, "pq_group_authentication_pending", /*optional=*/true, "Whether this address is recorded but its group has not been authenticated."},
                         {RPCResult::Type::BOOL, "pq_group_authenticated", /*optional=*/true, "Whether native PQ seed authentication established this wallet's group record."},
                         {RPCResult::Type::NUM, "pq_group_account", /*optional=*/true, "Group account."},
                         {RPCResult::Type::NUM, "pq_group_purpose", /*optional=*/true, "Receive/change/mining purpose 0/1/2."},
@@ -513,6 +514,7 @@ RPCHelpMan getaddressinfo()
         const auto height = pwallet->chain().getHeight();
         ret.pushKV("mercaweave", true);
         ret.pushKV("mercaweave_active", height && Consensus::MercaWeaveActive(Params().GetConsensus(), *height));
+        ret.pushKV("pq_group_authentication_pending", pwallet->IsPQGroupPending(scriptPubKey));
         ret.pushKV("pq_group_authenticated", pwallet->GetPQGroupRecord(scriptPubKey).has_value());
     }
 
@@ -527,6 +529,8 @@ RPCHelpMan getaddressinfo()
         ret.pushKV("pq_address_index", uint64_t{group->address});
         ret.pushKV("pq_group_public_key", HexStr(group->pk));
         ret.pushKV("pq_address_nonce", HexStr(group->nonce));
+    } else if (mine && std::holds_alternative<WitnessV2MercaturaPQ>(dest)) {
+        ret.pushKV("solvable", true);
     } else if (provider) {
         auto inferred = InferDescriptor(scriptPubKey, *provider);
         bool solvable = inferred->IsSolvable();
