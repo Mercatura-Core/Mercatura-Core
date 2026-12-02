@@ -12,6 +12,7 @@
 #include <key_io.h>
 #include <mining/solo.h>
 #include <policy/policy.h>
+#include <qt/askpassphrasedialog.h>
 #include <qt/bitcoinamountfield.h>
 #include <qt/bitcoinunits.h>
 #include <qt/clientmodel.h>
@@ -29,6 +30,7 @@
 #include <qt/transactionview.h>
 #include <qt/walletmodel.h>
 #include <qt/walletmodeltransaction.h>
+#include <qt/walletview.h>
 #include <script/solver.h>
 #include <test/util/setup_common.h>
 #include <validation.h>
@@ -586,6 +588,102 @@ void WalletTests::walletTests()
     }
 #endif
     TestGUI(m_node);
+}
+
+void WalletTests::encryptedReceiveTests()
+{
+    TestChain100Setup test{ChainType::REGTEST, {.extra_args={"-mercaweaveheight=1"}}};
+    auto loader = interfaces::MakeWalletLoader(*test.m_node.chain, *Assert(test.m_node.args));
+    test.m_node.wallet_loader = loader.get();
+    m_node.setContext(&test.m_node);
+    const auto wallet = SetupDescriptorsWallet(m_node, test);
+    const std::unique_ptr<const PlatformStyle> style{PlatformStyle::instantiate("other")};
+    MiniGUI gui(m_node, style.get());
+    gui.initModelForWallet(m_node, wallet, style.get());
+    WalletView view(gui.walletModel.get(), style.get(), nullptr);
+    auto* receive = view.findChild<ReceiveCoinsDialog*>();
+    QVERIFY(receive);
+    auto* selector = receive->findChild<QComboBox*>("receiveAddressType");
+    auto* button = receive->findChild<QPushButton*>("receiveButton");
+    QVERIFY(selector && button);
+    auto* requests = gui.walletModel->getRecentRequestsTableModel();
+    QSignalSpy unlocks(gui.walletModel.get(), &WalletModel::requireUnlock);
+    const SecureString passphrase{"qt-receive-test-passphrase"};
+
+    const auto generate = [&](int version, bool locked) {
+        selector->setCurrentIndex(version - 2);
+        QVERIFY(button->isEnabled());
+        const int before = requests->rowCount({});
+        button->click();
+        QCOMPARE(requests->rowCount({}), before + 1);
+        const auto address = requests->entry(0).recipient.address;
+        int actual_version;
+        std::vector<unsigned char> program;
+        QVERIFY(GetScriptForDestination(DecodeDestination(address.toStdString())).IsWitnessProgram(actual_version, program));
+        QCOMPARE(actual_version, version);
+        QCOMPARE(program.size(), size_t{32});
+        QCOMPARE(wallet->IsLocked(), locked);
+        if (locked) QVERIFY(!WITH_LOCK(wallet->cs_wallet, return wallet->HasMercaturaPQPlaintextSeed()));
+        for (auto* request : receive->findChildren<ReceiveRequestDialog*>()) request->close();
+        QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+        QCoreApplication::processEvents();
+        QVERIFY(button->isEnabled());
+    };
+
+    for (int version : {2, 3}) generate(version, false);
+    QCOMPARE(unlocks.count(), 0);
+    QVERIFY(wallet->EncryptWallet(passphrase));
+    QCoreApplication::processEvents();
+    QVERIFY(button->isEnabled());
+    // A newly opened Receive tab must also permit the locked-wallet workflow.
+    ReceiveCoinsDialog locked_receive(style.get());
+    locked_receive.setModel(gui.walletModel.get());
+    QVERIFY(locked_receive.findChild<QPushButton*>("receiveButton")->isEnabled());
+
+    // Drive the existing WalletView passphrase dialog, including its failure UI.
+    const auto answer_unlock = [&](const QString& answer, bool cancel) {
+        QTimer::singleShot(0, receive, [&, answer, cancel] {
+            auto* prompt = qobject_cast<AskPassphraseDialog*>(QApplication::activeModalWidget());
+            QVERIFY(prompt);
+            if (!cancel) {
+                prompt->findChild<QLineEdit*>("passEdit1")->setText(answer);
+                if (answer == "wrong") {
+                    QString error;
+                    ConfirmMessage(&error, 0ms);
+                    prompt->accept();
+                    QVERIFY(error.contains("incorrect"));
+                    QVERIFY(wallet->IsLocked());
+                } else {
+                    prompt->accept();
+                    return;
+                }
+            }
+            prompt->reject();
+            ConfirmMessage(nullptr, 0ms);
+        });
+    };
+    for (int version : {2, 3}) {
+        selector->setCurrentIndex(version - 2);
+        for (bool cancel : {true, false}) {
+            const int before = requests->rowCount({});
+            const int prompts = unlocks.count();
+            answer_unlock("wrong", cancel);
+            button->click();
+            QCOMPARE(unlocks.count(), prompts + 1);
+            QCOMPARE(requests->rowCount({}), before);
+            QVERIFY(wallet->IsLocked());
+            QVERIFY(!WITH_LOCK(wallet->cs_wallet, return wallet->HasMercaturaPQPlaintextSeed()));
+        }
+        const int prompts = unlocks.count();
+        answer_unlock(QString::fromStdString(std::string{passphrase.begin(), passphrase.end()}), false);
+        generate(version, true);
+        QCOMPARE(unlocks.count(), prompts + 1);
+    }
+    QVERIFY(wallet->Unlock(passphrase));
+    const int prompts = unlocks.count();
+    for (int version : {2, 3}) generate(version, false);
+    QCOMPARE(unlocks.count(), prompts);
+    QVERIFY(wallet->Lock());
 }
 
 void WalletTests::mercaweaveReceiveAndSendTests()

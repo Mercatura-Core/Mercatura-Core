@@ -1996,12 +1996,10 @@ bool CWallet::CanGetAddresses(bool internal) const
     LOCK(cs_wallet);
     (void)internal;
 
-    // Mercatura PQ v1 has no xpub/public-child derivation.
-    // New addresses therefore require both initialized PQ state
-    // and access to the plaintext master seed.
+    // Encrypted wallets can derive addresses after unlocking.
     return m_mercatura_pq_state.has_value() &&
-           m_mercatura_pq_master_seed.size() ==
-               MERCATURA_PQ_WALLET_MASTER_SEED_SIZE;
+           (HasMercaturaPQPlaintextSeed() ||
+            m_mercatura_pq_crypted_seed.IsStructurallyValid());
 }
 
 void CWallet::SetWalletFlag(uint64_t flags)

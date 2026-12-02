@@ -99,6 +99,7 @@ RPCHelpMan getnewaddress()
         output_type = parsed.value();
     }
 
+    EnsureWalletIsUnlocked(*pwallet);
     auto op_dest = pwallet->GetNewDestination(output_type, label);
     if (!op_dest) {
         throw JSONRPCError(RPC_WALLET_KEYPOOL_RAN_OUT, util::ErrorString(op_dest).original);
@@ -153,6 +154,7 @@ RPCHelpMan getrawchangeaddress()
         output_type = parsed.value();
     }
 
+    EnsureWalletIsUnlocked(*pwallet);
     auto op_dest = pwallet->GetNewChangeDestination(output_type);
     if (!op_dest) {
         throw JSONRPCError(RPC_WALLET_KEYPOOL_RAN_OUT, util::ErrorString(op_dest).original);

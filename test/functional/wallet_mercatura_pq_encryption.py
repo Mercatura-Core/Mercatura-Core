@@ -23,7 +23,7 @@ class MercaturaPQWalletEncryptionTest(BitcoinTestFramework):
         self.setup_clean_chain = True
 
         self.extra_args = [
-            ["-fallbackfee=0.01"],
+            ["-fallbackfee=0.01", "-mercaweaveheight=1"],
         ]
 
         self.rpc_timeout = 120
@@ -191,6 +191,17 @@ class MercaturaPQWalletEncryptionTest(BitcoinTestFramework):
             0,
         )
 
+        for address_type in ("bech32m", "mercaweave"):
+            assert_raises_rpc_error(
+                -13, "Please enter the wallet passphrase with walletpassphrase first",
+                sender.getnewaddress, "locked-receive", address_type,
+            )
+        assert_raises_rpc_error(
+            -14, "wallet passphrase entered was incorrect",
+            sender.walletpassphrase, passphrase + "wrong", 60,
+        )
+        assert_equal(sender.getwalletinfo()["unlocked_until"], 0)
+
         # Public PQ PSBT signing must not bypass wallet locking.
         assert_raises_rpc_error(
             -13,
@@ -309,10 +320,38 @@ class MercaturaPQWalletEncryptionTest(BitcoinTestFramework):
             0,
         )
 
-        self.log.info(
-            "Mercatura PQ encrypted-wallet spending "
-            "lifecycle passed"
-        )
+        # Receive and change must work before and after an encrypted-wallet restart.
+        addresses = {mining_address}
+        for restart in (False, True):
+            if restart:
+                self.restart_node(0)
+                node.loadwallet("pq_encrypted_sender")
+                sender = node.get_wallet_rpc("pq_encrypted_sender")
+            for address_type in ("bech32m", "mercaweave"):
+                assert_raises_rpc_error(
+                    -13, "Please enter the wallet passphrase with walletpassphrase first",
+                    sender.getnewaddress, "locked-receive", address_type,
+                )
+                assert_raises_rpc_error(
+                    -13, "Please enter the wallet passphrase with walletpassphrase first",
+                    sender.getrawchangeaddress, address_type,
+                )
+            sender.walletpassphrase(passphrase, 60)
+            unlocked_until = sender.getwalletinfo()["unlocked_until"]
+            for address_type, version in (("bech32m", 2), ("mercaweave", 3)):
+                address = sender.getnewaddress("unlocked-receive", address_type)
+                assert address not in addresses
+                addresses.add(address)
+                assert_equal(sender.getaddressinfo(address)["witness_version"], version)
+                assert_equal(sender.getwalletinfo()["unlocked_until"], unlocked_until)
+                change = sender.getrawchangeaddress(address_type)
+                assert change not in addresses
+                addresses.add(change)
+                assert_equal(sender.getaddressinfo(change)["witness_version"], version)
+                assert_equal(sender.getwalletinfo()["unlocked_until"], unlocked_until)
+            sender.walletlock()
+
+        self.log.info("Mercatura PQ encrypted-wallet spending and receive lifecycle passed")
 
 
 if __name__ == "__main__":
