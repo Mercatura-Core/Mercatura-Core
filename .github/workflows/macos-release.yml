@@ -85,7 +85,7 @@ jobs:
             test "$(lipo -archs "$binary")" = "$EXPECTED_ARCH"
             "$binary" --version > binary-version.txt
             cat binary-version.txt
-            grep -E '^Mercatura Core .*version v1\.0\.1([[:space:]]|$)' binary-version.txt
+            grep -E '^Mercatura Core .*version v1\.0\.2([[:space:]]|$)' binary-version.txt
           done
 
       - name: Validate deployed archive and bundle
