@@ -10,6 +10,7 @@ Raw preactivation blocks demonstrate historical unknown-witness permissiveness;
 they are never presented as safe wallet funding or protected ownership.
 """
 
+from contextlib import closing
 from copy import deepcopy
 from decimal import Decimal
 from pathlib import Path
@@ -332,7 +333,8 @@ class MercaWeaveTest(BitcoinTestFramework):
         # Emulate an existing encrypted wallet written before this migration.
         # Deleting the certificate never grants public ownership.
         node.unloadwallet("sender")
-        with sqlite3.connect(node.wallets_path / "sender" / "wallet.dat") as db:
+        # SQLite's transaction context does not close the connection.
+        with closing(sqlite3.connect(node.wallets_path / "sender" / "wallet.dat")) as db, db:
             keys = [key for key, in db.execute("SELECT key FROM main") if b"mercaturapqgroupmonitoring" in key]
             assert_equal(len(keys), 1)
             db.execute("DELETE FROM main WHERE key=?", (keys[0],))
@@ -407,7 +409,7 @@ class MercaWeaveTest(BitcoinTestFramework):
         assert_equal(restored.getaddressinfo(issued)["pq_group_index"], 1)
         assert_equal(node.verifychain(4, 0), True)
         node.unloadwallet("restored")
-        with sqlite3.connect(node.wallets_path / "restored" / "wallet.dat") as db:
+        with closing(sqlite3.connect(node.wallets_path / "restored" / "wallet.dat")) as db, db:
             key, value = next((key, value) for key, value in db.execute("SELECT key, value FROM main")
                               if b"mercaturapqgrouprecords" in key)
             changed = bytearray(value)
@@ -417,7 +419,7 @@ class MercaWeaveTest(BitcoinTestFramework):
         assert_raises_rpc_error(-4, "Wallet loading failed", node.loadwallet, "restored")
         # Legacy corruption still distinguishes a correct passphrase from bad
         # metadata; it must never be signed into a valid monitoring certificate.
-        with sqlite3.connect(node.wallets_path / "restored" / "wallet.dat") as db:
+        with closing(sqlite3.connect(node.wallets_path / "restored" / "wallet.dat")) as db, db:
             keys = [key for key, in db.execute("SELECT key FROM main") if b"mercaturapqgroupmonitoring" in key]
             assert_equal(len(keys), 1)
             db.execute("DELETE FROM main WHERE key=?", (keys[0],))
