@@ -254,7 +254,7 @@ BOOST_AUTO_TEST_CASE(native_sqlite_encryption_backup_restore_rotation_and_failed
     owner.reset();
     auto reloaded = Reload("sqlite-reloaded",SQLite(m_path_root/"owner"));
     BOOST_CHECK(reloaded->IsLocked());
-    BOOST_CHECK(!reloaded->GetPQGroupRecord(issued[0].Script(Genesis())));
+    BOOST_CHECK(reloaded->GetPQGroupRecord(issued[0].Script(Genesis())).has_value());
     BOOST_REQUIRE(reloaded->Unlock(passphrase));
     BOOST_CHECK(reloaded->GetPQGroupRecord(issued[0].Script(Genesis())).has_value());
     reloaded->Lock(); BOOST_CHECK(reloaded->GetPQGroupRecord(issued[0].Script(Genesis())).has_value());
@@ -284,13 +284,15 @@ BOOST_AUTO_TEST_CASE(native_sqlite_encryption_backup_restore_rotation_and_failed
     BOOST_CHECK(SerializeBytes(on_disk) == SerializeBytes(committed_records));
     const auto after_failed_commit = ProductionPathTestAccess::Issue(*restored); BOOST_REQUIRE(after_failed_commit);
     BOOST_CHECK_EQUAL(after_failed_commit->address,2);
-    // Authenticated encrypted metadata is provisional until native unlock.
+    // Legacy encrypted metadata without a monitoring certificate still needs
+    // private authentication; corruption must never create a certificate.
     fs::create_directories(m_path_root/"corrupt-encrypted");
     fs::copy_file(backup,m_path_root/"corrupt-encrypted"/"wallet.dat",fs::copy_options::none);
     auto corrupt_database = SQLite(m_path_root/"corrupt-encrypted");
     { auto batch = corrupt_database->MakeBatch(); wallet::PQGroupRecords metadata;
       BOOST_REQUIRE(batch->Read(wallet::DBKeys::PQGROUP_RECORDS,metadata)); metadata.mac[0] ^= 1;
-      BOOST_REQUIRE(batch->Write(wallet::DBKeys::PQGROUP_RECORDS,metadata)); }
+      BOOST_REQUIRE(batch->Write(wallet::DBKeys::PQGROUP_RECORDS,metadata));
+      BOOST_REQUIRE(batch->Erase(wallet::DBKeys::PQGROUP_MONITORING)); }
     auto corrupt = Reload("corrupt-encrypted",std::move(corrupt_database));
     BOOST_CHECK(!corrupt->Unlock(passphrase)); BOOST_CHECK(corrupt->IsLocked());
     BOOST_CHECK(!corrupt->GetPQGroupRecord(issued[0].Script(Genesis())));

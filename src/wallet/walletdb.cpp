@@ -48,6 +48,7 @@ const std::string MASTER_KEY{"mkey"};
 const std::string MERCATURA_PQ_STATE{"mercaturapqstate"};
 const std::string PQGROUP_RECORDS{"mercaturapqgrouprecords"};
 const std::string PQGROUP_REQUIRED{"mercaturapqgrouprequired"};
+const std::string PQGROUP_MONITORING{"mercaturapqgroupmonitoring"};
 const std::string MERCATURA_PQ_SEED{"mercaturapqseed"};
 const std::string MERCATURA_PQ_CRYPTED_SEED{"mercaturapqcryptedseed"};
 const std::string MERCATURA_PQ_KEY_LOCATOR{"mercaturapqkeylocator"};
@@ -180,6 +181,11 @@ bool WalletBatch::WritePQGroupRecords(const PQGroupRecords& records)
         WriteIC(DBKeys::PQGROUP_RECORDS,records,true);
 }
 
+bool WalletBatch::WritePQGroupMonitoring(const PQGroupMonitoring& monitoring)
+{
+    return WriteIC(DBKeys::PQGROUP_MONITORING, monitoring, true);
+}
+
 bool WalletBatch::WriteMercaturaPQSeed(
     const CKeyingMaterial& seed)
 {
@@ -244,6 +250,16 @@ bool WalletBatch::EraseWatchOnly(const CScript &dest)
         return false;
     }
     return EraseIC(std::make_pair(DBKeys::WATCHS, dest));
+}
+
+bool WalletBatch::WritePQGroupCatchup(const CBlockLocator& locator)
+{
+    return WriteIC(std::string{"mercaturapqgroupcatchup"}, locator);
+}
+
+bool WalletBatch::ReadPQGroupCatchup(CBlockLocator& locator)
+{
+    return m_batch->Read(std::string{"mercaturapqgroupcatchup"}, locator);
 }
 
 bool WalletBatch::WriteBestBlock(const CBlockLocator& locator)
@@ -1423,6 +1439,20 @@ DBErrors WalletBatch::LoadWallet(CWallet* pwallet)
 
         // Check paired metadata presence before publishing grouped ownership.
         bool group_records_loaded{false}, group_records_required{false};
+        bool monitoring_loaded{false};
+        result = std::max(LoadRecords(pwallet,*m_batch,DBKeys::PQGROUP_MONITORING,
+            [&](CWallet* wallet, DataStream& key, DataStream& value, std::string& error)
+                EXCLUSIVE_LOCKS_REQUIRED(wallet->cs_wallet) {
+                PQGroupMonitoring monitoring;
+                value >> monitoring;
+                if (!key.empty() || !value.empty() || monitoring_loaded ||
+                    !wallet->LoadPQGroupMonitoring(monitoring)) {
+                    error = "Invalid PQ group public monitoring certificate";
+                    return DBErrors::CORRUPT;
+                }
+                monitoring_loaded = true;
+                return DBErrors::LOAD_OK;
+            }).m_result,result);
         result = std::max(LoadRecords(pwallet,*m_batch,DBKeys::PQGROUP_REQUIRED,
             [&](CWallet*, DataStream& key, DataStream& value, std::string& error) {
                 uint32_t version; value >> version;
@@ -1445,6 +1475,7 @@ DBErrors WalletBatch::LoadWallet(CWallet* pwallet)
             }).m_result,result);
         if (group_records_loaded != group_records_required ||
             group_records_loaded != pwallet->IsWalletFlagSet(WALLET_FLAG_MERCAWEAVE)) result = DBErrors::CORRUPT;
+        if (monitoring_loaded && !group_records_loaded) result = DBErrors::CORRUPT;
 
         // Load tx records after authenticated/provisional ownership metadata.
         result = std::max(LoadTxRecords(pwallet, *m_batch, any_unordered), result);

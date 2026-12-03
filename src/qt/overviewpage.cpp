@@ -191,6 +191,10 @@ void OverviewPage::setBalance(const interfaces::WalletBalances& balances)
     ui->labelUnconfirmed->setText(BitcoinUnits::formatWithPrivacy(unit, balances.unconfirmed_balance, BitcoinUnits::SeparatorStyle::ALWAYS, m_privacy));
     ui->labelImmature->setText(BitcoinUnits::formatWithPrivacy(unit, balances.immature_balance, BitcoinUnits::SeparatorStyle::ALWAYS, m_privacy));
     ui->labelTotal->setText(BitcoinUnits::formatWithPrivacy(unit, balances.balance + balances.unconfirmed_balance + balances.immature_balance, BitcoinUnits::SeparatorStyle::ALWAYS, m_privacy));
+    // Keep the inherited synchronization indicator visible during recovery.
+    const bool out_of_sync = m_chain_sync_pending || balances.authentication_pending || balances.catchup_pending;
+    ui->labelWalletStatus->setVisible(out_of_sync);
+    ui->labelTransactionsStatus->setVisible(out_of_sync);
     // only show immature (newly mined) balance if it's non-zero, so as not to complicate things
     // for the non-mining users
     bool showImmature = balances.immature_balance != 0;
@@ -231,6 +235,7 @@ void OverviewPage::setWalletModel(WalletModel *model)
         connect(filter.get(), &TransactionFilterProxy::rowsInserted, this, &OverviewPage::LimitTransactionRows);
         connect(filter.get(), &TransactionFilterProxy::rowsRemoved, this, &OverviewPage::LimitTransactionRows);
         connect(filter.get(), &TransactionFilterProxy::rowsMoved, this, &OverviewPage::LimitTransactionRows);
+        connect(filter.get(), &TransactionFilterProxy::modelReset, this, &OverviewPage::LimitTransactionRows);
         LimitTransactionRows();
         // Keep up to date with wallet
         setBalance(model->getCachedBalance());
@@ -287,8 +292,11 @@ void OverviewPage::updateAlerts(const QString &warnings)
 
 void OverviewPage::showOutOfSyncWarning(bool fShow)
 {
-    ui->labelWalletStatus->setVisible(fShow);
-    ui->labelTransactionsStatus->setVisible(fShow);
+    m_chain_sync_pending = fShow;
+    const auto balances = walletModel ? walletModel->getCachedBalance() : interfaces::WalletBalances{};
+    const bool out_of_sync = fShow || balances.authentication_pending || balances.catchup_pending;
+    ui->labelWalletStatus->setVisible(out_of_sync);
+    ui->labelTransactionsStatus->setVisible(out_of_sync);
 }
 
 void OverviewPage::setMonospacedFont(const QFont& f)

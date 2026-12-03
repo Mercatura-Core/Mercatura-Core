@@ -49,6 +49,10 @@ CoinControlDialog::CoinControlDialog(CCoinControl& coin_control, WalletModel* _m
     platformStyle(_platformStyle)
 {
     ui->setupUi(this);
+    connect(model, &WalletModel::ownershipChanged, this, [this] {
+        updateView();
+        updateLabels(m_coin_control, model, this);
+    });
     ui->treeWidget->headerItem()->setText(COLUMN_TYPE, tr("Input type"));
     for (int column = COLUMN_TYPE + 1; column < ui->treeWidget->columnCount(); ++column) ui->treeWidget->setColumnHidden(column, true);
     ui->inputTypeFilter->setItemData(0, 0);

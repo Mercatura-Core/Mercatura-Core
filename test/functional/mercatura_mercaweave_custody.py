@@ -703,6 +703,15 @@ class CustodyTest(MercaWeaveTest):
             ),
         )
 
+    def wait_for_recovery(self, wallet):
+        def complete():
+            info = wallet.getwalletinfo()
+            assert_equal(info["pq_group_catchup_error"], "")
+            # Idle gaps between bounded scans do not imply recovery is complete.
+            return not info["pq_group_catchup_pending"] and info["scanning"] is False
+
+        self.wait_until(complete)
+
     def recovery(self, alice, reward, recipient):
         node, relay, cold = self.nodes
         node.createwallet("vault", load_on_startup=True)
@@ -751,10 +760,11 @@ class CustodyTest(MercaWeaveTest):
         vault = node.get_wallet_rpc("vault")
         alice = node.get_wallet_rpc("alice")
         assert_equal(vault.getwalletinfo()["unlocked_until"], 0)
+        self.wait_for_recovery(vault)
         cold_info = vault.getaddressinfo(known[0])
-        assert not cold_info["pq_group_authenticated"]
-        assert cold_info["pq_group_authentication_pending"]
-        assert not cold_info["ismine"] and not cold_info["solvable"]
+        assert cold_info["pq_group_authenticated"]
+        assert not cold_info["pq_group_authentication_pending"]
+        assert cold_info["ismine"] and cold_info["solvable"]
         foreign_info = vault.getaddressinfo(recipient)
         assert not foreign_info["ismine"] and not foreign_info["solvable"]
         foreign_group = vault.getaddressinfo(alice.getnewmercaweaveaddress())
@@ -763,10 +773,11 @@ class CustodyTest(MercaWeaveTest):
         assert not foreign_group["ismine"] and not foreign_group["solvable"]
         assert vault.getaddressinfo(v2)["ismine"]
         assert vault.getaddressinfo(v2)["solvable"]
-        assert not vault.listunspent(0, 9999999, known)
-        assert_equal(vault.getbalance(), Decimal("2"))
+        assert_equal({c["address"] for c in vault.listunspent(0, 9999999, known)}, set(known))
+        assert_equal(vault.getbalance(), expected)
         assert_raises_rpc_error(-14, "passphrase", vault.walletpassphrase, "wrong-test-password", 30)
-        assert not vault.listunspent(0, 9999999, known)
+        assert_equal({c["address"] for c in vault.listunspent(0, 9999999, known)}, set(known))
+        self.reject("cold-locked-monitoring-does-not-authorize-spending", vault.walletprocesspsbt, funded["psbt"])
         vault.walletpassphrase(PASS, 600)
         assert_equal({c["address"] for c in vault.listunspent()}, {v2, *known, late})
         for address in [*known, late]:
@@ -784,7 +795,7 @@ class CustodyTest(MercaWeaveTest):
         self.record(
             "encrypted-cold-restart-unlock-without-rescan-relock",
             balance=expected,
-            cold_group_unauthenticated=True,
+            cold_group_authenticated_without_unlock=True,
             public_ownership_retained_after_authentication=True,
         )
         # Reinitialize only this test's own node-2 datadir, retaining the old
@@ -815,7 +826,7 @@ class CustodyTest(MercaWeaveTest):
             funded["psbt"],
         )
         restored.walletpassphrase(PASS, 600)
-        restored.rescanblockchain()
+        self.wait_for_recovery(restored)
         assert_equal(restored.getbalance(), expected)
         assert all(restored.getaddressinfo(a)["ismine"] for a in [v2, *known, late])
         assert all(
@@ -841,6 +852,7 @@ class CustodyTest(MercaWeaveTest):
         cold.restorewallet("stale", str(early))
         stale = cold.get_wallet_rpc("stale")
         stale.walletpassphrase(PASS, 600)
+        self.wait_for_recovery(stale)
         stale.rescanblockchain()
         assert not stale.getaddressinfo(late)["ismine"]
         before = stale.getbalance()

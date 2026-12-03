@@ -10,6 +10,11 @@
 #include <interfaces/mining.h>
 #include <interfaces/node.h>
 #include <key_io.h>
+#include <rpc/util.h>
+#include <wallet/context.h>
+#include <rpc/server.h>
+#include <rpc/request.h>
+#include <wallet/rpc/wallet.h>
 #include <mining/solo.h>
 #include <policy/policy.h>
 #include <qt/askpassphrasedialog.h>
@@ -694,6 +699,8 @@ void WalletTests::mercaweaveReceiveAndSendTests()
     auto loader = interfaces::MakeWalletLoader(*test.m_node.chain, *Assert(test.m_node.args));
     test.m_node.wallet_loader = loader.get();
     m_node.setContext(&test.m_node);
+    m_node.setNetworkActive(false);
+    QVERIFY(!m_node.getNetworkActive());
     const auto wallet = SetupDescriptorsWallet(m_node, test);
     const std::unique_ptr<const PlatformStyle> style{PlatformStyle::instantiate("other")};
     MiniGUI gui(m_node, style.get());
@@ -831,6 +838,7 @@ void WalletTests::mercaweaveReceiveAndSendTests()
         WITH_LOCK(cs_main, return test.m_node.chainman->ActiveChain().Tip()->GetBlockHash()));
     SyncUpWallet(wallet, m_node);
     gui.walletModel->pollBalanceChanged();
+    QTRY_COMPARE(gui.walletModel->getTransactionTableModel()->pendingNotificationCount(), size_t{0});
     // A cold encrypted load must republish existing grouped outputs to the
     // actual Coin Control model on unlock, without a rescan.
     const SecureString cold_passphrase{"qt-cold-index-test-passphrase"};
@@ -840,6 +848,9 @@ void WalletTests::mercaweaveReceiveAndSendTests()
         std::vector<bilingual_str> warnings;
         QVERIFY(cold->PopulateWalletFromDB(error, warnings) == wallet::DBErrors::LOAD_OK);
         QVERIFY(cold->EncryptWallet(cold_passphrase));
+        // This branch exercises the one-time legacy migration. Newly issued
+        // and migrated wallets are checked below without erasing the certificate.
+        QVERIFY(cold->GetDatabase().MakeBatch()->Erase(wallet::DBKeys::PQGROUP_MONITORING));
         cold = std::make_shared<CWallet>(test.m_node.chain.get(), "cold-qt", wallet::DuplicateMockDatabase(cold->GetDatabase()));
         QVERIFY(cold->PopulateWalletFromDB(error, warnings) == wallet::DBErrors::LOAD_OK);
         cold->SetLastBlockProcessed(206, WITH_LOCK(cs_main, return test.m_node.chainman->ActiveChain().Tip()->GetBlockHash()));
@@ -852,7 +863,7 @@ void WalletTests::mercaweaveReceiveAndSendTests()
         const auto change_text = request.recipient.address;
         cold_gui.sendCoinsDialog.findChild<QLineEdit*>("lineEditCoinControlChange")->setText(change_text);
         cold_gui.sendCoinsDialog.findChild<QCheckBox*>("checkBoxCoinControlChange")->setChecked(true);
-        QVERIFY(cold_gui.sendCoinsDialog.findChild<QLabel*>("labelCoinControlChangeLabel")->text().contains("authenticate"));
+        QVERIFY(cold_gui.sendCoinsDialog.findChild<QLabel*>("labelCoinControlChangeLabel")->text().contains("Unknown change"));
         QVERIFY(!IsValidDestination(cold_control->destChange));
         const auto has_grouped_coin = [&]() {
             CoinControlDialog coins(*cold_control, cold_gui.walletModel.get(), style.get());
@@ -863,6 +874,213 @@ void WalletTests::mercaweaveReceiveAndSendTests()
             return false;
         };
         QVERIFY(!has_grouped_coin());
+        {
+            auto corrupt_database = wallet::DuplicateMockDatabase(cold->GetDatabase());
+            {
+                auto batch = corrupt_database->MakeBatch();
+                wallet::PQGroupRecords records;
+                QVERIFY(batch->Read(wallet::DBKeys::PQGROUP_RECORDS, records));
+                records.mac[0] ^= 1;
+                QVERIFY(batch->Write(wallet::DBKeys::PQGROUP_RECORDS, records));
+            }
+            auto corrupt_wallet = std::make_shared<CWallet>(test.m_node.chain.get(), "corrupt-qt", std::move(corrupt_database));
+            QVERIFY(corrupt_wallet->PopulateWalletFromDB(error, warnings) == wallet::DBErrors::LOAD_OK);
+            corrupt_wallet->SetLastBlockProcessed(206,
+                WITH_LOCK(cs_main, return test.m_node.chainman->ActiveChain().Tip()->GetBlockHash()));
+            MiniGUI corrupt_gui(m_node, style.get());
+            corrupt_gui.initModelForWallet(m_node, corrupt_wallet, style.get());
+            QVERIFY(!corrupt_gui.walletModel->setWalletLocked(false, SecureString{"wrong"}));
+            try {
+                corrupt_gui.walletModel->setWalletLocked(false, cold_passphrase);
+                QFAIL("Expected PQ metadata authentication error");
+            } catch (const std::runtime_error& failure) {
+                QVERIFY(QString::fromUtf8(failure.what()).contains("PQ group metadata authentication failed"));
+            }
+            QVERIFY_EXCEPTION_THROWN(corrupt_gui.walletModel->changePassphrase(cold_passphrase, SecureString{"replacement"}), std::runtime_error);
+            QVERIFY(corrupt_wallet->IsLocked());
+            QVERIFY(corrupt_wallet->PQGroupAuthenticationPending());
+        }
+        const auto verify_authenticated_accounting = [&] {
+            auto accounting_wallet = std::make_shared<CWallet>(test.m_node.chain.get(), "accounting-qt",
+                wallet::DuplicateMockDatabase(cold->GetDatabase()));
+            QVERIFY(accounting_wallet->PopulateWalletFromDB(error, warnings) == wallet::DBErrors::LOAD_OK);
+            accounting_wallet->SetLastBlockProcessed(206,
+                WITH_LOCK(cs_main, return test.m_node.chainman->ActiveChain().Tip()->GetBlockHash()));
+            MiniGUI accounting_gui(m_node, style.get());
+            accounting_gui.initModelForWallet(m_node, accounting_wallet, style.get());
+            auto* accounting_control = accounting_gui.sendCoinsDialog.getCoinControl();
+            accounting_gui.sendCoinsDialog.findChild<QLineEdit*>("lineEditCoinControlChange")->setText(change_text);
+            accounting_gui.sendCoinsDialog.findChild<QCheckBox*>("checkBoxCoinControlChange")->setChecked(true);
+            const auto has_accounting_grouped_coin = [&] {
+                CoinControlDialog coins(*accounting_control, accounting_gui.walletModel.get(), style.get());
+                for (QTreeWidgetItemIterator it(coins.findChild<QTreeWidget*>("treeWidget")); *it; ++it) {
+                    if ((*it)->text(6) == "MercaWeave (v3)") return true;
+                }
+                return false;
+            };
+            // Keep every view alive across authentication. No polling timer,
+            // new block, incoming transaction, rescan or wallet reload follows.
+            OverviewPage accounting_overview(style.get());
+            accounting_overview.setWalletModel(accounting_gui.walletModel.get());
+            accounting_gui.walletModel->pollBalanceChanged();
+            const auto pending_balance = accounting_gui.walletModel->getCachedBalance().balance;
+            const auto expected_balances = gui.walletModel->wallet().getBalances();
+            const auto expected_balance = expected_balances.balance;
+            QVERIFY(expected_balance > pending_balance);
+            CoinControlDialog open_coins(*accounting_control, accounting_gui.walletModel.get(), style.get());
+            const auto open_has_grouped_coin = [&] {
+                for (QTreeWidgetItemIterator it(open_coins.findChild<QTreeWidget*>("treeWidget")); *it; ++it) {
+                    if ((*it)->text(6) == "MercaWeave (v3)") return true;
+                }
+                return false;
+            };
+            auto* history = accounting_gui.walletModel->getTransactionTableModel();
+            QSignalSpy ownership_changed(accounting_gui.walletModel.get(), &WalletModel::ownershipChanged);
+            QSignalSpy balance_changed(accounting_gui.walletModel.get(), &WalletModel::balanceChanged);
+            QSignalSpy history_reset(history, &QAbstractItemModel::modelReset);
+            QSignalSpy history_inserted(history, &QAbstractItemModel::rowsInserted);
+            const auto authentication_tip = accounting_gui.walletModel->getLastBlockProcessed();
+            const auto authentication_tx_count = accounting_gui.walletModel->wallet().getWalletTxs().size();
+            QSignalSpy network_changed(accounting_gui.clientModel.get(), &ClientModel::networkActiveChanged);
+            QSignalSpy blocks_changed(accounting_gui.clientModel.get(), &ClientModel::numBlocksChanged);
+            QVERIFY(accounting_gui.walletModel->wallet().getBalances().authentication_pending);
+            QVERIFY(!accounting_overview.findChild<QLabel*>("labelBalance")->text().contains("authentication"));
+            accounting_overview.showOutOfSyncWarning(false);
+            QVERIFY(!accounting_overview.findChild<QPushButton*>("labelWalletStatus")->isHidden());
+            QVERIFY(!FindTx(*history, funding[0].hash).isValid());
+            QVERIFY(!open_has_grouped_coin());
+            QVERIFY(!accounting_wallet->Unlock(SecureString{"wrong"}));
+            qApp->processEvents();
+            QCOMPARE(ownership_changed.count(), 0);
+            QCOMPARE(history_reset.count(), 0);
+            QCOMPARE(accounting_gui.walletModel->getCachedBalance().balance, pending_balance);
+            QVERIFY(!has_accounting_grouped_coin());
+            QVERIFY(accounting_wallet->Unlock(cold_passphrase));
+            // Relock before queued GUI notifications run: public accounting must
+            // not depend on keeping the private seed available.
+            QVERIFY(accounting_wallet->Lock());
+            QVERIFY(accounting_wallet->IsLocked());
+            QTRY_COMPARE(ownership_changed.count(), 1);
+            QVERIFY(!m_node.getNetworkActive());
+            QCOMPARE(network_changed.count(), 0);
+            QCOMPARE(blocks_changed.count(), 0);
+            QVERIFY(accounting_gui.walletModel->getLastBlockProcessed() == authentication_tip);
+            QCOMPARE(accounting_gui.walletModel->wallet().getWalletTxs().size(), authentication_tx_count);
+            QCOMPARE(balance_changed.count(), 1);
+            QCOMPARE(history_reset.count(), 1);
+            QCOMPARE(history_inserted.count(), 0);
+            // Check balances and table contents independently: a balance refresh
+            // must not serve as evidence that historical rows were reconstructed.
+            const auto verify_balances = [&] {
+                QCOMPARE(accounting_gui.walletModel->getCachedBalance().balance, expected_balance);
+                CompareBalance(*accounting_gui.walletModel, expected_balance, accounting_overview.findChild<QLabel*>("labelBalance"));
+                QCOMPARE(accounting_gui.walletModel->getCachedBalance().unconfirmed_balance, expected_balances.unconfirmed_balance);
+                QCOMPARE(accounting_gui.walletModel->getCachedBalance().immature_balance, expected_balances.immature_balance);
+                CompareBalance(*accounting_gui.walletModel, expected_balances.unconfirmed_balance, accounting_overview.findChild<QLabel*>("labelUnconfirmed"));
+                CompareBalance(*accounting_gui.walletModel, expected_balances.immature_balance, accounting_overview.findChild<QLabel*>("labelImmature"));
+            };
+            const auto verify_history = [&] {
+                const auto* source_history = gui.walletModel->getTransactionTableModel();
+                QCOMPARE(history->rowCount({}), source_history->rowCount({}));
+                for (int row = 0; row < source_history->rowCount({}); ++row) {
+                    const auto recovered = history->index(row, 0);
+                    const auto expected = source_history->index(row, 0);
+                    for (const auto role : {TransactionTableModel::TxHashRole, TransactionTableModel::AmountRole, TransactionTableModel::TypeRole}) {
+                        QCOMPARE(history->data(recovered, role), source_history->data(expected, role));
+                    }
+                }
+                const auto recovered_row = FindTx(*history, funding[0].hash);
+                QVERIFY(recovered_row.isValid());
+                const auto source_row = FindTx(*gui.walletModel->getTransactionTableModel(), funding[0].hash);
+                QVERIFY(source_row.isValid());
+                QCOMPARE(history->data(recovered_row, TransactionTableModel::AmountRole),
+                    gui.walletModel->getTransactionTableModel()->data(source_row, TransactionTableModel::AmountRole));
+                auto* recent = accounting_overview.findChild<QListView*>("listTransactions");
+                QVERIFY(recent && recent->model());
+                QVERIFY(FindTx(*recent->model(), funding[0].hash).isValid());
+                for (int row = 0; row < recent->model()->rowCount(); ++row) {
+                    QCOMPARE(recent->isRowHidden(row), row >= 5);
+                }
+            };
+            QVERIFY(!accounting_gui.walletModel->wallet().getBalances().authentication_pending);
+            QVERIFY(accounting_gui.walletModel->wallet().getBalances().catchup_pending);
+            verify_balances();
+            QVERIFY(!accounting_overview.findChild<QPushButton*>("labelWalletStatus")->isHidden());
+            // The snapshot refresh above needs no scan; completing recovery is
+            // a separate operation and works with the private seed erased.
+            for (int attempt = 0; attempt < 5 && accounting_wallet->PQGroupCatchupPending(); ++attempt) {
+                accounting_wallet->CatchUpPQGroups();
+            }
+            QVERIFY(!accounting_wallet->PQGroupCatchupPending());
+            QTRY_VERIFY(!accounting_gui.walletModel->getCachedBalance().catchup_pending);
+            verify_balances();
+            verify_history();
+            QVERIFY(accounting_overview.findChild<QPushButton*>("labelWalletStatus")->isHidden());
+            // A migrated encrypted wallet exposes the same balances, history
+            // and coin control immediately on a cold locked reload.
+            auto restart = std::make_shared<CWallet>(test.m_node.chain.get(), "monitoring-restart",
+                wallet::DuplicateMockDatabase(accounting_wallet->GetDatabase()));
+            QVERIFY(restart->PopulateWalletFromDB(error, warnings) == wallet::DBErrors::LOAD_OK);
+            restart->SetLastBlockProcessed(206, authentication_tip);
+            QVERIFY(restart->IsLocked());
+            QVERIFY(!WITH_LOCK(restart->cs_wallet, return restart->HasMercaturaPQPlaintextSeed()));
+            MiniGUI restarted_gui(m_node, style.get());
+            restarted_gui.initModelForWallet(m_node, restart, style.get());
+            QCOMPARE(restarted_gui.walletModel->getCachedBalance().balance, expected_balance);
+            auto* restarted_history = restarted_gui.walletModel->getTransactionTableModel();
+            QCOMPARE(restarted_history->rowCount({}), history->rowCount({}));
+            for (int row = 0; row < history->rowCount({}); ++row) {
+                for (const auto role : {TransactionTableModel::TxHashRole, TransactionTableModel::AmountRole, TransactionTableModel::TypeRole})
+                    QCOMPARE(restarted_history->data(restarted_history->index(row, 0), role), history->data(history->index(row, 0), role));
+            }
+            QVERIFY(FindTx(*restarted_history, funding[0].hash).isValid());
+            WalletContext rpc_context;
+            rpc_context.chain = test.m_node.chain.get();
+            rpc_context.args = test.m_node.args;
+            WITH_LOCK(rpc_context.wallets_mutex, rpc_context.wallets.push_back(restart));
+            CRPCTable wallet_rpc;
+            for (const auto& command : wallet::GetWalletRPCCommands()) wallet_rpc.appendCommand(command.name, &command);
+            if (RPCIsInWarmup(nullptr)) SetRPCWarmupFinished();
+            JSONRPCRequest rpc_request;
+            rpc_request.context = &rpc_context;
+            rpc_request.URI = "/wallet/monitoring-restart";
+            rpc_request.strMethod = "getbalances";
+            rpc_request.params = UniValue{UniValue::VARR};
+            const auto rpc_balances = wallet_rpc.execute(rpc_request)["mine"];
+            QCOMPARE(AmountFromValue(rpc_balances["trusted"]), restarted_gui.walletModel->getCachedBalance().balance);
+            QCOMPARE(AmountFromValue(rpc_balances["untrusted_pending"]), restarted_gui.walletModel->getCachedBalance().unconfirmed_balance);
+            QCOMPARE(AmountFromValue(rpc_balances["immature"]), restarted_gui.walletModel->getCachedBalance().immature_balance);
+            rpc_request.strMethod = "gettransaction";
+            rpc_request.params.push_back(funding[0].hash.GetHex());
+            const auto rpc_transaction = wallet_rpc.execute(rpc_request);
+            const auto restarted_row = FindTx(*restarted_history, funding[0].hash);
+            QCOMPARE(AmountFromValue(rpc_transaction["amount"]), restarted_history->data(restarted_row, TransactionTableModel::AmountRole).toLongLong());
+            QVERIFY(restarted_gui.walletModel->wallet().isSpendable(destination));
+            wallet::CCoinControl locked_policy;
+            const auto locked_spend = restarted_gui.walletModel->wallet().createTransaction(
+                std::vector<wallet::CRecipient>{{*standard, COIN, false}}, locked_policy, true, std::nullopt);
+            QVERIFY(!locked_spend);
+            QVERIFY(restart->IsLocked());
+            CoinControlDialog restarted_coins(*accounting_control, restarted_gui.walletModel.get(), style.get());
+            bool restarted_group{false};
+            for (QTreeWidgetItemIterator it(restarted_coins.findChild<QTreeWidget*>("treeWidget")); *it; ++it)
+                restarted_group |= (*it)->text(6) == "MercaWeave (v3)";
+            QVERIFY(restarted_group);
+            QVERIFY(open_has_grouped_coin());
+            QVERIFY(has_accounting_grouped_coin());
+            QVERIFY(accounting_control->destChange == destination);
+            QVERIFY(!accounting_gui.sendCoinsDialog.findChild<QLabel*>("labelCoinControlChangeLabel")->text().contains("authenticate"));
+            QVERIFY(accounting_wallet->IsLocked());
+            QVERIFY(accounting_wallet->Unlock(cold_passphrase));
+            QVERIFY(accounting_wallet->Lock());
+            qApp->processEvents();
+            const int refresh_count = ownership_changed.count();
+            QVERIFY(accounting_wallet->Unlock(cold_passphrase));
+            QVERIFY(accounting_wallet->Lock());
+            qApp->processEvents();
+            QCOMPARE(ownership_changed.count(), refresh_count);
+        };
+        verify_authenticated_accounting();
         QVERIFY(!cold->Unlock(SecureString{"wrong"}));
         QVERIFY(!has_grouped_coin());
         // Proceed directly to Send: unlock must revalidate the pending custom
@@ -895,6 +1113,74 @@ void WalletTests::mercaweaveReceiveAndSendTests()
         }
         cold->Lock();
         QVERIFY(has_grouped_coin());
+        // A new on-chain receipt observed before authentication is deliberately
+        // excluded from ownership. The worker must discover it after relocking.
+        auto legacy_receipt_db = wallet::DuplicateMockDatabase(cold->GetDatabase());
+        QVERIFY(legacy_receipt_db->MakeBatch()->Erase(wallet::DBKeys::PQGROUP_MONITORING));
+        auto pending_wallet = std::make_shared<CWallet>(test.m_node.chain.get(), "pending-receipt-qt",
+            std::move(legacy_receipt_db));
+        QVERIFY(pending_wallet->PopulateWalletFromDB(error, warnings) == wallet::DBErrors::LOAD_OK);
+        pending_wallet->SetLastBlockProcessed(206,
+            WITH_LOCK(cs_main, return test.m_node.chainman->ActiveChain().Tip()->GetBlockHash()));
+        auto pending_handler = test.m_node.chain->handleNotifications(pending_wallet);
+        MiniGUI pending_gui(m_node, style.get());
+        pending_gui.initModelForWallet(m_node, pending_wallet, style.get());
+        const auto receipt_block = test.CreateAndProcessBlock({}, GetScriptForDestination(destination));
+        test.m_node.chain->waitForNotificationsIfTipChanged({});
+        const auto receipt_id = receipt_block.vtx[0]->GetHash();
+        QVERIFY(WITH_LOCK(pending_wallet->cs_wallet, return !pending_wallet->mapWallet.contains(receipt_id)));
+        auto* pending_history = pending_gui.walletModel->getTransactionTableModel();
+        QSignalSpy recovered_insertions(pending_history, &QAbstractItemModel::rowsInserted);
+        QVERIFY(pending_wallet->Unlock(cold_passphrase));
+        QVERIFY(pending_wallet->Lock());
+        wallet::GetMockableDatabase(*pending_wallet).m_pass = false;
+        pending_wallet->CatchUpPQGroups();
+        wallet::GetMockableDatabase(*pending_wallet).m_pass = true;
+        QVERIFY(pending_wallet->PQGroupCatchupPending());
+        for (int attempt = 0; attempt < 5 && pending_wallet->PQGroupCatchupPending(); ++attempt) {
+            pending_wallet->CatchUpPQGroups();
+        }
+        QVERIFY(!pending_wallet->PQGroupCatchupPending());
+        auto durable = std::make_shared<CWallet>(test.m_node.chain.get(), "durable-receipt-qt",
+            wallet::DuplicateMockDatabase(pending_wallet->GetDatabase()));
+        QVERIFY(durable->PopulateWalletFromDB(error, warnings) == wallet::DBErrors::LOAD_OK);
+        QVERIFY(WITH_LOCK(durable->cs_wallet, return durable->mapWallet.contains(receipt_id)));
+        QTRY_VERIFY(FindTx(*pending_history, receipt_id).isValid());
+        QCOMPARE(recovered_insertions.count(), 0);
+        QVERIFY(pending_wallet->IsLocked());
+        const int recovered_rows = pending_history->rowCount({});
+        pending_wallet->CatchUpPQGroups();
+        qApp->processEvents();
+        QCOMPARE(pending_history->rowCount({}), recovered_rows);
+
+        // A migrated cold wallet recognizes a new real grouped reward while
+        // locked, through the normal chain notification and table paths.
+        durable->SetLastBlockProcessed(
+            WITH_LOCK(cs_main, return test.m_node.chainman->ActiveChain().Height()),
+            WITH_LOCK(cs_main, return test.m_node.chainman->ActiveChain().Tip()->GetBlockHash()));
+        auto durable_handler = test.m_node.chain->handleNotifications(durable);
+        MiniGUI durable_gui(m_node, style.get());
+        durable_gui.initModelForWallet(m_node, durable, style.get());
+        QVERIFY(durable->IsLocked());
+        QVERIFY(!durable_gui.transactionView.findChild<QLabel*>("mercaweaveAccountingStatus"));
+        auto* live_history = durable_gui.walletModel->getTransactionTableModel();
+        QSignalSpy live_insertions(live_history, &QAbstractItemModel::rowsInserted);
+        QSignalSpy automatic_progress(durable_gui.walletModel.get(), &WalletModel::showProgress);
+        const auto live_block = test.CreateAndProcessBlock({}, GetScriptForDestination(destination));
+        test.m_node.chain->waitForNotificationsIfTipChanged({});
+        const auto live_id = live_block.vtx[0]->GetHash();
+        QVERIFY(WITH_LOCK(durable->cs_wallet, return durable->mapWallet.contains(live_id)));
+        QTRY_VERIFY(FindTx(*live_history, live_id).isValid());
+        QCOMPARE(live_insertions.count(), 1);
+        durable_gui.walletModel->pollBalanceChanged();
+        QCOMPARE(durable_gui.walletModel->getCachedBalance().immature_balance,
+            durable_gui.walletModel->wallet().getBalances().immature_balance);
+        for (int attempt = 0; attempt < 5 && durable->PQGroupCatchupPending(); ++attempt) durable->CatchUpPQGroups();
+        QVERIFY(!durable->PQGroupCatchupPending());
+        qApp->processEvents();
+        QCOMPARE(automatic_progress.count(), 0);
+        QVERIFY(durable->IsLocked());
+        QVERIFY(!WITH_LOCK(durable->cs_wallet, return durable->HasMercaturaPQPlaintextSeed()));
     }
     for (const auto mode : {wallet::PQSpendingMode::STANDARD_V2, wallet::PQSpendingMode::MERCAWEAVE_V3}) {
         wallet::CCoinControl policy;

@@ -43,6 +43,9 @@ static RPCHelpMan getwalletinfo()
                         {RPCResult::Type::STR, "walletname", "the wallet name"},
                         {RPCResult::Type::NUM, "walletversion", "(DEPRECATED) only related to unsupported legacy wallet, returns the latest version 169900 for backwards compatibility"},
                         {RPCResult::Type::STR, "format", "the database format (only sqlite)"},
+                        {RPCResult::Type::BOOL, "pq_group_authentication_pending", "MercaWeave accounting requires authentication"},
+                        {RPCResult::Type::BOOL, "pq_group_catchup_pending", "MercaWeave transaction recovery is incomplete"},
+                        {RPCResult::Type::STR, "pq_group_catchup_error", "Recovery limitation, or empty string"},
                         {RPCResult::Type::NUM, "txcount", "the total number of transactions in the wallet"},
                         {RPCResult::Type::NUM, "keypoolsize", "how many new keys are pre-generated (only counts external keys)"},
                         {RPCResult::Type::NUM, "keypoolsize_hd_internal", /*optional=*/true, "how many new keys are pre-generated for internal use (used for change outputs, only appears if the wallet is using this feature, otherwise external keys are used)"},
@@ -88,6 +91,9 @@ static RPCHelpMan getwalletinfo()
     obj.pushKV("walletname", pwallet->GetName());
     obj.pushKV("walletversion", latest_legacy_wallet_minversion);
     obj.pushKV("format", pwallet->GetDatabase().Format());
+    obj.pushKV("pq_group_authentication_pending", pwallet->PQGroupAuthenticationPending());
+    obj.pushKV("pq_group_catchup_pending", pwallet->PQGroupCatchupPending());
+    obj.pushKV("pq_group_catchup_error", pwallet->PQGroupCatchupError());
     obj.pushKV("txcount", pwallet->mapWallet.size());
     obj.pushKV("keypoolsize", kpExternalSize);
     obj.pushKV("keypoolsize_hd_internal", pwallet->GetKeyPoolSize() - kpExternalSize);

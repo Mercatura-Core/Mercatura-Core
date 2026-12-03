@@ -204,6 +204,9 @@ RPCHelpMan getbalance()
 
     bool avoid_reuse = GetAvoidReuseFlag(*pwallet, request.params[3]);
 
+    if (pwallet->PQGroupAuthenticationPending()) {
+        throw JSONRPCError(RPC_WALLET_ERROR, "MercaWeave accounting incomplete: authentication or catch-up pending; see getwalletinfo.");
+    }
     const auto bal = GetBalance(*pwallet, min_depth, avoid_reuse);
 
     return ValueFromAmount(bal.m_mine_trusted);
@@ -432,6 +435,9 @@ RPCHelpMan getbalances()
 
     LOCK(wallet.cs_wallet);
 
+    if (wallet.PQGroupAuthenticationPending()) {
+        throw JSONRPCError(RPC_WALLET_ERROR, "MercaWeave accounting incomplete: authentication or catch-up pending; see getwalletinfo.");
+    }
     const auto bal = GetBalance(wallet);
     UniValue balances{UniValue::VOBJ};
     {

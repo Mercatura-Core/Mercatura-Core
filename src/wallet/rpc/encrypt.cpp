@@ -71,6 +71,9 @@ RPCHelpMan walletpassphrase()
         }
 
         if (!pwallet->Unlock(strWalletPass)) {
+            if (pwallet->PQGroupUnlockFailed()) {
+                throw JSONRPCError(RPC_WALLET_ERROR, "PQ group metadata authentication failed. Wallet remains locked; restore verified wallet metadata from a trusted backup.");
+            }
             // Check if the passphrase has a null character (see #27067 for details)
             if (strWalletPass.find('\0') == std::string::npos) {
                 throw JSONRPCError(RPC_WALLET_PASSPHRASE_INCORRECT, "Error: The wallet passphrase entered was incorrect.");
@@ -158,6 +161,7 @@ RPCHelpMan walletpassphrasechange()
 
     bilingual_str error;
     if (!pwallet->ChangeWalletPassphrase(strOldWalletPass, strNewWalletPass, &error)) {
+        if (pwallet->PQGroupUnlockFailed()) throw JSONRPCError(RPC_WALLET_ERROR, error.original);
         if (!error.empty()) throw JSONRPCError(RPC_DATABASE_ERROR, error.original);
         // Check if the old passphrase had a null character (see #27067 for details)
         if (strOldWalletPass.find('\0') == std::string::npos) {

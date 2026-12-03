@@ -7,6 +7,7 @@
 #define BITCOIN_WALLET_WALLET_H
 
 #include <addresstype.h>
+#include <primitives/block.h>
 #include <consensus/amount.h>
 #include <interfaces/chain.h>
 #include <interfaces/handler.h>
@@ -488,12 +489,21 @@ private:
     friend class mercaweave::ProductionPathTestAccess;
     std::shared_ptr<const mercaweave::IsolatedExecution> m_group_execution GUARDED_BY(cs_wallet);
     std::optional<PQGroupRecords> m_pq_group_records GUARDED_BY(cs_wallet);
+    std::optional<PQGroupMonitoring> m_pq_group_monitoring GUARDED_BY(cs_wallet);
     std::map<CScript,size_t> m_pq_group_index GUARDED_BY(cs_wallet);
     bool m_pq_group_verified GUARDED_BY(cs_wallet){false};
+    bool m_pq_group_unlock_failed GUARDED_BY(cs_wallet){false};
+    bool m_pq_group_catchup_pending GUARDED_BY(cs_wallet){false};
+    bool m_pq_group_replaying GUARDED_BY(cs_wallet){false};
+    bool m_pq_group_replaying_mempool GUARDED_BY(cs_wallet){false};
+    std::string m_pq_group_catchup_error GUARDED_BY(cs_wallet);
+    CBlockLocator m_pq_group_catchup_locator GUARDED_BY(cs_wallet);
     // Empty in production: GetStrongRandBytes is mandatory. Only the guarded
     // fixture friend can inject deterministic/failing entropy for tests.
     mercaweave::RandomSource m_pq_group_test_entropy GUARDED_BY(cs_wallet);
     bool AuthenticatePQGroups(const CKeyingMaterial&) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    bool VerifyPQGroupMonitoring(const PQGroupRecords&) const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    bool PersistPQGroupMonitoring(const PQGroupRecords&, const CKeyingMaterial&) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
     std::shared_ptr<const mercaweave::IsolatedExecution> PQGroupExecution() const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
     std::optional<PQGroupRecord> IssuePQGroupAddress(uint32_t account, uint8_t purpose);
     std::optional<common::PSBTError> FillPQGroupPSBT(PartiallySignedTransaction&, bool& complete,
@@ -597,12 +607,18 @@ public:
         std::function<bool(const CKeyingMaterial&)> cb) const;
 
     bool LoadPQGroupRecords(const PQGroupRecords&) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    bool LoadPQGroupMonitoring(const PQGroupMonitoring&) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
     bool MercaWeaveAvailable() const;
     bool MercaWeaveActive() const;
     util::Result<CTxDestination> GetNewPQGroupDestination(const std::string& label, uint32_t account = 0, uint8_t purpose = 0);
     std::optional<PQGroupRecord> GetPQGroupRecord(const CScript&) const;
     // Recorded public metadata only; never establishes ownership or solvability.
     bool IsPQGroupPending(const CScript&) const;
+    bool PQGroupAuthenticationPending() const;
+    bool PQGroupCatchupPending() const;
+    bool PQGroupUnlockFailed() const;
+    std::string PQGroupCatchupError() const;
+    void CatchUpPQGroups();
     std::vector<CScript> GetPQGroupScripts() const;
     std::optional<mercaweave::Sizes> EstimatePQGroupTransaction(const CTransaction&,
         const std::vector<CTxOut>&, const CCoinControl* coin_control = nullptr) const;
@@ -779,7 +795,7 @@ public:
         //! USER_ABORT.
         uint256 last_failed_block;
     };
-    ScanResult ScanForWalletTransactions(const uint256& start_block, int start_height, std::optional<int> max_height, const WalletRescanReserver& reserver, bool fUpdate, bool save_progress);
+    ScanResult ScanForWalletTransactions(const uint256& start_block, int start_height, std::optional<int> max_height, const WalletRescanReserver& reserver, bool fUpdate, bool save_progress, bool show_progress = true);
     void transactionRemovedFromMempool(const CTransactionRef& tx, MemPoolRemovalReason reason) override;
     /** Set the next time this wallet should resend transactions to 12-36 hours from now, ~1 day on average. */
     void SetNextResend() { m_next_resend = GetDefaultNextResend(); }
@@ -976,6 +992,9 @@ public:
      * @note called with lock cs_wallet held.
      */
     boost::signals2::signal<void(const Txid& hashTx, ChangeType status)> NotifyTransactionChanged;
+
+    /** Public ownership changed after authentication; called with cs_wallet held. */
+    boost::signals2::signal<void()> NotifyOwnershipChanged;
 
     /** Show progress e.g. for rescan */
     boost::signals2::signal<void (const std::string &title, int nProgress)> ShowProgress;

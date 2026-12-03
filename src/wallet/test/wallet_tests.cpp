@@ -661,6 +661,188 @@ BOOST_FIXTURE_TEST_CASE(mercatura_pq_wallet_encryption_lifecycle, TestingSetup)
     }
 }
 
+BOOST_FIXTURE_TEST_CASE(mercaweave_pending_recovery_and_unlock_diagnostics, TestingSetup)
+{
+    const SecureString passphrase{"disposable-group-recovery"};
+    CKeyingMaterial seed(32, 0x42);
+    CScript native_script;
+    auto original = std::make_shared<CWallet>(m_node.chain.get(), "group-recovery", CreateMockableWalletDatabase());
+    {
+        LOCK(original->cs_wallet);
+        original->SetWalletFlag(WALLET_FLAG_DESCRIPTORS);
+        original->SetWalletFlag(WALLET_FLAG_BLANK_WALLET);
+        original->SetWalletFlag(WALLET_FLAG_MERCAWEAVE);
+        MercaturaPQWalletState state;
+        BOOST_REQUIRE(original->LoadMercaturaPQState(state));
+        BOOST_REQUIRE(original->LoadMercaturaPQSeed(seed));
+        WalletBatch batch(original->GetDatabase());
+        BOOST_REQUIRE(batch.WriteMercaturaPQState(state));
+        BOOST_REQUIRE(batch.WriteMercaturaPQSeed(seed));
+        const auto native = original->GetNewMercaturaPQDestination(false);
+        BOOST_REQUIRE(native);
+        native_script = GetScriptForDestination(*native);
+        PQGroupRecords records;
+        const auto& genesis = Params().GetConsensus().hashGenesisBlock;
+        std::copy(genesis.begin(), genesis.end(), records.genesis.begin());
+        records.mac = records.Authenticate(seed);
+        BOOST_REQUIRE(batch.WritePQGroupRecords(records));
+        BOOST_REQUIRE(original->LoadPQGroupRecords(records));
+        BOOST_REQUIRE(original->EncryptWallet(passphrase));
+    }
+    // Simulate a pre-migration encrypted wallet; an unsigned legacy range
+    // must still require one successful authentication.
+    BOOST_REQUIRE(original->GetDatabase().MakeBatch()->Erase(DBKeys::PQGROUP_MONITORING));
+    auto database = DuplicateMockDatabase(original->GetDatabase());
+    auto corrupt_database = DuplicateMockDatabase(original->GetDatabase());
+    {
+        auto batch = corrupt_database->MakeBatch();
+        PQGroupRecords records;
+        BOOST_REQUIRE(batch->Read(DBKeys::PQGROUP_RECORDS, records));
+        records.mac[0] ^= 1;
+        BOOST_REQUIRE(batch->Write(DBKeys::PQGROUP_RECORDS, records));
+    }
+    auto load = [&](std::unique_ptr<WalletDatabase> db) {
+        auto wallet = std::make_shared<CWallet>(m_node.chain.get(), "reloaded", std::move(db));
+        bilingual_str error;
+        std::vector<bilingual_str> warnings;
+        BOOST_REQUIRE(wallet->PopulateWalletFromDB(error, warnings) == DBErrors::LOAD_OK);
+        wallet->SetLastBlockProcessed(0, Params().GetConsensus().hashGenesisBlock);
+        return wallet;
+    };
+    auto wallet = load(std::move(database));
+    BOOST_CHECK(wallet->PQGroupAuthenticationPending());
+    BOOST_CHECK(wallet->PQGroupCatchupPending());
+    wallet->CatchUpPQGroups(); // Unauthenticated records cannot initiate discovery.
+    BOOST_CHECK(wallet->PQGroupCatchupPending());
+    BOOST_CHECK(!wallet->Unlock(SecureString{"wrong"}));
+    BOOST_CHECK(!wallet->PQGroupUnlockFailed());
+    auto failed_migration = load(DuplicateMockDatabase(wallet->GetDatabase()));
+    GetMockableDatabase(*failed_migration).m_pass = false;
+    BOOST_CHECK_THROW(failed_migration->Unlock(passphrase), std::runtime_error);
+    GetMockableDatabase(*failed_migration).m_pass = true;
+    BOOST_CHECK(failed_migration->IsLocked());
+    BOOST_CHECK(!failed_migration->PQGroupUnlockFailed());
+    BOOST_CHECK(!WITH_LOCK(failed_migration->cs_wallet, return failed_migration->HasMercaturaPQPlaintextSeed()));
+    BOOST_CHECK(failed_migration->PQGroupAuthenticationPending());
+    BOOST_REQUIRE(wallet->Unlock(passphrase));
+    BOOST_REQUIRE(wallet->Lock());
+    BOOST_CHECK(WITH_LOCK(wallet->cs_wallet, return wallet->IsMine(native_script)));
+    BOOST_CHECK(!wallet->PQGroupAuthenticationPending());
+    // Simulate unavailable/pruned block data without deleting fixture files.
+    CBlockIndex* tip;
+    unsigned int status;
+    {
+        LOCK(cs_main);
+        tip = m_node.chainman->ActiveChain().Tip();
+        status = tip->nStatus;
+        tip->nStatus &= ~BLOCK_HAVE_DATA;
+    }
+    wallet->CatchUpPQGroups();
+    { LOCK(cs_main); tip->nStatus = status; }
+    BOOST_CHECK(wallet->PQGroupCatchupPending());
+    BOOST_CHECK(!wallet->PQGroupCatchupError().empty());
+    // Interrupted recovery and database failure must retain the old boundary.
+    int live_notifications{0};
+    int live_attempts{0};
+    auto live_handler = wallet->NotifyTransactionChanged.connect([&](const Txid&, ChangeType type) {
+        if (type == CT_NEW) ++live_notifications;
+    });
+    auto interrupt = wallet->ShowProgress.connect([&](const std::string&, int progress) {
+        if (progress != 0) return;
+        ++live_attempts;
+        CMutableTransaction live;
+        live.vin.emplace_back(COutPoint{Txid::FromUint256(uint256{1}), 0});
+        live.vout.emplace_back(COIN, native_script);
+        wallet->transactionAddedToMempool(MakeTransactionRef(live));
+        wallet->AbortRescan();
+    });
+    {
+        WalletRescanReserver explicit_scan(*wallet);
+        BOOST_REQUIRE(explicit_scan.reserve());
+        const auto result = wallet->ScanForWalletTransactions(Params().GetConsensus().hashGenesisBlock,
+            0, 0, explicit_scan, true, false);
+        BOOST_CHECK(result.last_scanned_block.IsNull());
+    }
+    interrupt.disconnect();
+    live_handler.disconnect();
+    BOOST_CHECK_EQUAL(live_attempts, 1);
+    BOOST_CHECK_MESSAGE(live_notifications == 1, "live notifications=" << live_notifications << "; recovery error=" << wallet->PQGroupCatchupError());
+    BOOST_CHECK(wallet->PQGroupCatchupPending());
+    int background_progress{0};
+    auto progress_handler = wallet->ShowProgress.connect([&](const std::string&, int) { ++background_progress; });
+    GetMockableDatabase(*wallet).m_pass = false;
+    wallet->CatchUpPQGroups();
+    GetMockableDatabase(*wallet).m_pass = true;
+    BOOST_CHECK(wallet->PQGroupCatchupPending());
+    wallet->CatchUpPQGroups();
+    BOOST_CHECK(!wallet->PQGroupCatchupPending());
+    BOOST_CHECK(wallet->PQGroupCatchupError().empty());
+    BOOST_CHECK(wallet->IsLocked());
+    CBlockLocator cursor;
+    BOOST_REQUIRE(WalletBatch(wallet->GetDatabase()).ReadPQGroupCatchup(cursor));
+    BOOST_CHECK(!cursor.IsNull());
+    const auto count = wallet->mapWallet.size();
+    wallet->CatchUpPQGroups();
+    BOOST_CHECK_EQUAL(wallet->mapWallet.size(), count);
+    auto restarted = load(DuplicateMockDatabase(wallet->GetDatabase()));
+    BOOST_CHECK(restarted->PQGroupCatchupPending());
+    BOOST_CHECK(!restarted->PQGroupAuthenticationPending());
+    BOOST_CHECK(restarted->IsLocked());
+    BOOST_CHECK(!WITH_LOCK(restarted->cs_wallet, return restarted->HasMercaturaPQPlaintextSeed()));
+    restarted->CatchUpPQGroups();
+    BOOST_CHECK(!restarted->PQGroupCatchupPending());
+    BOOST_CHECK_EQUAL(background_progress, 0);
+    progress_handler.disconnect();
+
+    // Signed records, signature, signer commitment, version and network are
+    // independently checked before a locked wallet publishes ownership.
+    for (int mutation = 0; mutation < 6; ++mutation) {
+        auto damaged = DuplicateMockDatabase(wallet->GetDatabase());
+        auto batch = damaged->MakeBatch();
+        PQGroupMonitoring certificate;
+        PQGroupRecords records;
+        BOOST_REQUIRE(batch->Read(DBKeys::PQGROUP_MONITORING, certificate));
+        BOOST_REQUIRE(batch->Read(DBKeys::PQGROUP_RECORDS, records));
+        if (mutation == 0) certificate.signature[0] ^= 1;
+        if (mutation == 1) certificate.public_key[0] ^= 1;
+        if (mutation == 2) certificate.version = 2;
+        if (mutation == 3) records.mac[0] ^= 1;
+        if (mutation == 4) records.genesis[0] ^= 1;
+        if (mutation == 5) {
+            // Even a valid signature from an attacker-selected key is not an
+            // ownership certificate without the independent wallet anchor.
+            mercaweave::KeyPair foreign(mercaweave::B32{0x73});
+            certificate.public_key = foreign.pk;
+            const auto message = mercaweave::SerializeBytes(records);
+            constexpr std::string_view context{"Mercatura/PQGroupMonitoring/v1"};
+            const mercaweave::B32 randomness{};
+            BOOST_REQUIRE_EQUAL(mercatura_mldsa65_sign(certificate.signature.data(), certificate.signature.size(),
+                message.data(), message.size(), reinterpret_cast<const unsigned char*>(context.data()), context.size(),
+                randomness.data(), randomness.size(), foreign.sk.data(), foreign.sk.size()), 1);
+        }
+        BOOST_REQUIRE(batch->Write(DBKeys::PQGROUP_MONITORING, certificate));
+        BOOST_REQUIRE(batch->Write(DBKeys::PQGROUP_RECORDS, records));
+        CWallet rejected(m_node.chain.get(), "tampered-monitor", std::move(damaged));
+        bilingual_str error;
+        std::vector<bilingual_str> warnings;
+        BOOST_CHECK(rejected.PopulateWalletFromDB(error, warnings) == DBErrors::CORRUPT);
+    }
+    auto corrupt = load(std::move(corrupt_database));
+    BOOST_CHECK(!corrupt->Unlock(passphrase));
+    BOOST_CHECK(corrupt->PQGroupUnlockFailed());
+    BOOST_CHECK(corrupt->IsLocked());
+    BOOST_CHECK(corrupt->PQGroupAuthenticationPending());
+    BOOST_CHECK(!corrupt->Unlock(SecureString{"wrong"}));
+    BOOST_CHECK(!corrupt->PQGroupUnlockFailed());
+    bilingual_str change_error;
+    BOOST_CHECK(!corrupt->ChangeWalletPassphrase(passphrase, SecureString{"replacement"}, &change_error));
+    BOOST_CHECK(corrupt->PQGroupUnlockFailed());
+    BOOST_CHECK(change_error.original.find("PQ group metadata authentication failed") != std::string::npos);
+    BOOST_CHECK(!corrupt->ChangeWalletPassphrase(SecureString{"wrong"}, passphrase, &change_error));
+    BOOST_CHECK(!corrupt->PQGroupUnlockFailed());
+
+}
+
 BOOST_FIXTURE_TEST_CASE(mercatura_pq_wallet_encryption_tamper_rejection, TestingSetup)
 {
     MercaturaPQWalletState state;

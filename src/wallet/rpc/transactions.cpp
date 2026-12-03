@@ -494,6 +494,9 @@ RPCHelpMan listtransactions()
     std::vector<UniValue> ret;
     {
         LOCK(pwallet->cs_wallet);
+        if (pwallet->PQGroupAuthenticationPending()) {
+            throw JSONRPCError(RPC_WALLET_ERROR, "MercaWeave history incomplete: authentication or catch-up pending; see getwalletinfo.");
+        }
 
         const CWallet::TxItems & txOrdered = pwallet->wtxOrdered;
 
@@ -585,6 +588,9 @@ RPCHelpMan listsinceblock()
     wallet.BlockUntilSyncedToCurrentChain();
 
     LOCK(wallet.cs_wallet);
+    if (wallet.PQGroupAuthenticationPending()) {
+        throw JSONRPCError(RPC_WALLET_ERROR, "MercaWeave history incomplete: authentication or catch-up pending; see getwalletinfo.");
+    }
 
     std::optional<int> height;    // Height of the specified block or the common ancestor, if the block provided was in a deactivated chain.
     std::optional<int> altheight; // Height of the specified block, even if it's in a deactivated chain.

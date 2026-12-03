@@ -69,6 +69,7 @@ private:
     ClientModel* clientModel{nullptr};
     WalletModel* model{nullptr};
     std::unique_ptr<wallet::CCoinControl> m_coin_control;
+    bool m_change_authentication_pending{false};
     std::unique_ptr<WalletModelTransaction> m_current_transaction;
     bool fNewRecipientAllowed{true};
     bool fFeeMinimized{true};

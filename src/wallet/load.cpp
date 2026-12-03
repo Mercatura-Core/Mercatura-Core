@@ -170,6 +170,9 @@ void StartWallets(WalletContext& context)
         pwallet->postInitProcess();
     }
 
+    context.scheduler->scheduleEvery([&context] {
+        for (const auto& wallet : GetWallets(context)) wallet->CatchUpPQGroups();
+    }, 1s);
     context.scheduler->scheduleEvery([&context] { MaybeResendWalletTxs(context); }, 1min);
 }
 

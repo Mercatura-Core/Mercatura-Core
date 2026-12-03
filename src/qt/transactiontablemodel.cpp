@@ -297,6 +297,23 @@ void TransactionTableModel::updateTransaction(const QString &hash, int status, b
     priv->NotifyTransactionChanged(updated, static_cast<ChangeType>(status), showTransaction);
 }
 
+bool TransactionTableModel::refreshOwnership()
+{
+    std::set<interfaces::WalletTx> txs;
+    if (!walletModel->wallet().tryGetWalletTxs(txs)) return false;
+    QList<TransactionRecord> records;
+    for (const auto& tx : txs) {
+        if (TransactionRecord::showTransaction()) records.append(TransactionRecord::decomposeTransaction(tx));
+    }
+    // Ownership can change amounts, types and the number of rows per tx.
+    // A reset also refreshes overview proxies without announcing old receipts
+    // as new incoming payments through rowsInserted.
+    beginResetModel();
+    priv->cachedWallet.swap(records);
+    endResetModel();
+    return true;
+}
+
 size_t TransactionTableModel::pendingNotificationCount() const
 {
     std::lock_guard lock{priv->m_notifications_mutex};

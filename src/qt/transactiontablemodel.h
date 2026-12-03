@@ -79,6 +79,7 @@ public:
     QModelIndex index(int row, int column, const QModelIndex & parent = QModelIndex()) const override;
     bool processingQueuedTransactions() const { return fProcessingQueuedTransactions; }
     size_t pendingNotificationCount() const;
+    bool refreshOwnership();
 
 private:
     WalletModel *walletModel;

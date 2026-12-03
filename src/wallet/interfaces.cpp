@@ -144,12 +144,24 @@ public:
     }
     bool isCrypted() override { return m_wallet->HasEncryptionKeys(); }
     bool lock() override { return m_wallet->Lock(); }
-    bool unlock(const SecureString& wallet_passphrase) override { return m_wallet->Unlock(wallet_passphrase); }
+    bool unlock(const SecureString& wallet_passphrase) override
+    {
+        LOCK(m_wallet->cs_wallet);
+        const bool unlocked = m_wallet->Unlock(wallet_passphrase);
+        if (!unlocked && m_wallet->PQGroupUnlockFailed()) {
+            throw std::runtime_error("PQ group metadata authentication failed. Wallet remains locked; restore verified wallet metadata from a trusted backup.");
+        }
+        return unlocked;
+    }
     bool isLocked() override { return m_wallet->IsLocked(); }
     bool changeWalletPassphrase(const SecureString& old_wallet_passphrase,
         const SecureString& new_wallet_passphrase) override
     {
-        return m_wallet->ChangeWalletPassphrase(old_wallet_passphrase, new_wallet_passphrase);
+        LOCK2(m_wallet->m_relock_mutex, m_wallet->cs_wallet);
+        bilingual_str error;
+        const bool changed = m_wallet->ChangeWalletPassphrase(old_wallet_passphrase, new_wallet_passphrase, &error);
+        if (!changed && m_wallet->PQGroupUnlockFailed()) throw std::runtime_error(error.original);
+        return changed;
     }
     void abortRescan() override { m_wallet->AbortRescan(); }
     bool backupWallet(const std::string& filename) override { return m_wallet->BackupWallet(filename); }
@@ -356,6 +368,13 @@ public:
         }
         return result;
     }
+    bool tryGetWalletTxs(std::set<WalletTx>& txs) override
+    {
+        TRY_LOCK(m_wallet->cs_wallet, locked_wallet);
+        if (!locked_wallet) return false;
+        txs = getWalletTxs();
+        return true;
+    }
     bool tryGetTxStatus(const Txid& txid,
         interfaces::WalletTxStatus& tx_status,
         uint256& block_hash) override
@@ -409,6 +428,8 @@ public:
     {
         const auto bal = GetBalance(*m_wallet);
         WalletBalances result;
+        result.authentication_pending = m_wallet->PQGroupAuthenticationPending();
+        result.catchup_pending = m_wallet->PQGroupCatchupPending();
         result.balance = bal.m_mine_trusted;
         result.unconfirmed_balance = bal.m_mine_untrusted_pending;
         result.immature_balance = bal.m_mine_immature;
@@ -564,6 +585,10 @@ public:
     {
         return MakeSignalHandler(m_wallet->NotifyTransactionChanged.connect(
             [fn](const Txid& txid, ChangeType status) { fn(txid, status); }));
+    }
+    std::unique_ptr<Handler> handleOwnershipChanged(OwnershipChangedFn fn) override
+    {
+        return MakeSignalHandler(m_wallet->NotifyOwnershipChanged.connect(fn));
     }
     std::unique_ptr<Handler> handleCanGetAddressesChanged(CanGetAddressesChangedFn fn) override
     {

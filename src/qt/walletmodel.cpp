@@ -52,6 +52,8 @@ WalletModel::WalletModel(std::unique_ptr<interfaces::Wallet> wallet, ClientModel
     optionsModel(client_model.getOptionsModel()),
     timer(new QTimer(this))
 {
+    // Views created before the first timer tick need the verified core snapshot.
+    m_cached_balances = m_wallet->getBalances();
     addressTableModel = new AddressTableModel(this);
     transactionTableModel = new TransactionTableModel(platformStyle, this);
     recentRequestsTableModel = new RecentRequestsTableModel(this);
@@ -139,6 +141,23 @@ void WalletModel::updateTransaction()
 {
     // Balance and number of transactions might have changed
     fForceCheckBalanceChanged = true;
+}
+
+void WalletModel::updateOwnership()
+{
+    // The core callback may arrive while unlock still holds cs_wallet. Retry
+    // on the event loop, independently of block tips and the balance timer.
+    fForceCheckBalanceChanged = true;
+    if (!transactionTableModel->refreshOwnership()) {
+        QTimer::singleShot(MODEL_UPDATE_DELAY, this, &WalletModel::updateOwnership);
+        return;
+    }
+    pollBalanceChanged();
+    if (fForceCheckBalanceChanged) {
+        QTimer::singleShot(MODEL_UPDATE_DELAY, this, &WalletModel::updateOwnership);
+        return;
+    }
+    Q_EMIT ownershipChanged();
 }
 
 void WalletModel::updateAddressBook(const QString &address, const QString &label,
@@ -445,6 +464,10 @@ static void NotifyCanGetAddressesChanged(WalletModel* walletmodel)
 void WalletModel::subscribeToCoreSignals()
 {
     // Connect signals to wallet
+    m_handler_ownership_changed = m_wallet->handleOwnershipChanged([this] {
+        const bool invoked = QMetaObject::invokeMethod(this, "updateOwnership", Qt::QueuedConnection);
+        assert(invoked);
+    });
     m_handler_unload = m_wallet->handleUnload(std::bind_front(&NotifyUnload, this));
     m_handler_status_changed = m_wallet->handleStatusChanged(std::bind_front(&NotifyKeyStoreStatusChanged, this));
     m_handler_address_book_changed = m_wallet->handleAddressBookChanged(std::bind_front(NotifyAddressBookChanged, this));
@@ -456,6 +479,7 @@ void WalletModel::subscribeToCoreSignals()
 void WalletModel::unsubscribeFromCoreSignals()
 {
     // Disconnect signals from wallet
+    m_handler_ownership_changed->disconnect();
     m_handler_unload->disconnect();
     m_handler_status_changed->disconnect();
     m_handler_address_book_changed->disconnect();

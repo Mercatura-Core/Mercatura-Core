@@ -94,6 +94,7 @@ extern const std::string WATCHMETA;
 extern const std::string WATCHS;
 extern const std::string PQGROUP_RECORDS;
 extern const std::string PQGROUP_REQUIRED;
+extern const std::string PQGROUP_MONITORING;
 
 // Keys in this set pertain only to the legacy wallet (LegacyScriptPubKeyMan) and are removed during migration from legacy to descriptors.
 extern const std::unordered_set<std::string> LEGACY_TYPES;
@@ -244,6 +245,9 @@ public:
 
     bool WriteMercaturaPQState(const MercaturaPQWalletState& state);
     bool WritePQGroupRecords(const PQGroupRecords&);
+    bool WritePQGroupMonitoring(const PQGroupMonitoring&);
+    bool WritePQGroupCatchup(const CBlockLocator&);
+    bool ReadPQGroupCatchup(CBlockLocator&);
     bool WriteMercaturaPQSeed(const CKeyingMaterial& seed);
     bool EraseMercaturaPQSeed();
     bool WriteMercaturaPQCryptedSeed(

@@ -13,6 +13,7 @@ they are never presented as safe wallet funding or protected ownership.
 from copy import deepcopy
 from decimal import Decimal
 from pathlib import Path
+import sqlite3
 
 from test_framework.address import address_to_scriptpubkey
 from test_framework.blocktools import add_witness_commitment, create_block, create_coinbase
@@ -292,6 +293,8 @@ class MercaWeaveTest(BitcoinTestFramework):
         self.mine(1, standard)
         sender.sendtoaddress(group0, Decimal("3"))
         self.mine(1, standard)
+        sender.sendtoaddress(recipient, Decimal("10"))
+        self.mine(1, standard)
         sender.encryptwallet("public functional-test password")
         self.restart_node(0)
         self.connect_nodes(0, 1)
@@ -299,8 +302,90 @@ class MercaWeaveTest(BitcoinTestFramework):
             node.loadwallet("sender")
         sender = node.get_wallet_rpc("sender")
         assert_raises_rpc_error(-13, "walletpassphrase", sender.getnewmercaweaveaddress)
+        # Newly written public ownership is verified before any unlock. The
+        # inherited wallet RPCs remain usable for ordinary locked monitoring.
+        assert_equal(sender.getwalletinfo()["unlocked_until"], 0)
+        assert not sender.getwalletinfo()["pq_group_authentication_pending"]
+        self.wait_until(lambda: not sender.getwalletinfo()["pq_group_catchup_pending"])
+        assert sender.getaddressinfo(group0)["ismine"]
+        assert sender.getbalance() > 0
+        assert sender.listtransactions("*", 1000)
+        assert sender.listsinceblock()["transactions"]
+        assert any(coin.get("address") == group0 for coin in sender.listunspent())
+        assert_raises_rpc_error(-13, "walletpassphrase", sender.sendtoaddress, recipient, Decimal("1"))
+        locked_receipt = receiver.sendtoaddress(group0, Decimal("0.12"))
+        self.sync_all()
+        assert_equal(sender.gettransaction(locked_receipt)["confirmations"], 0)
+        self.mine(1, standard)
+        self.sync_all()
+        assert sender.gettransaction(locked_receipt)["confirmations"] > 0
+        verified_balance = sender.getbalance()
+        verified_history = sender.listtransactions("*", 1000)
+        self.restart_node(0)
+        self.connect_nodes(0, 1)
+        if "sender" not in node.listwallets():
+            node.loadwallet("sender")
+        sender = node.get_wallet_rpc("sender")
+        assert_equal(sender.getwalletinfo()["unlocked_until"], 0)
+        assert_equal(sender.getbalance(), verified_balance)
+        assert_equal(sender.listtransactions("*", 1000), verified_history)
+        # Emulate an existing encrypted wallet written before this migration.
+        # Deleting the certificate never grants public ownership.
+        node.unloadwallet("sender")
+        with sqlite3.connect(node.wallets_path / "sender" / "wallet.dat") as db:
+            keys = [key for key, in db.execute("SELECT key FROM main") if b"mercaturapqgroupmonitoring" in key]
+            assert_equal(len(keys), 1)
+            db.execute("DELETE FROM main WHERE key=?", (keys[0],))
+        node.loadwallet("sender")
+        sender = node.get_wallet_rpc("sender")
+        assert sender.getwalletinfo()["pq_group_authentication_pending"]
+        assert_raises_rpc_error(-4, "accounting incomplete", sender.getbalance)
+        assert_raises_rpc_error(-4, "accounting incomplete", sender.getbalances)
+        assert_raises_rpc_error(-4, "history incomplete", sender.listtransactions)
+        assert_raises_rpc_error(-4, "history incomplete", sender.listsinceblock)
+        assert_raises_rpc_error(-14, "passphrase entered was incorrect", sender.walletpassphrase, "wrong", 1)
+        missed_confirmed = receiver.sendtoaddress(group0, Decimal("0.25"))
+        self.sync_all()
+        self.mine(1, standard)
+        self.sync_all()
+        # Reorganize while ownership is pending, then replay onto the new branch.
+        orphan = node.getbestblockhash()
+        node.invalidateblock(orphan)
+        relay.invalidateblock(orphan)
+        self.mine(2, standard)
+        self.sync_all()
+        # Advancing/flushing the ordinary tip must not lose the recovery range.
+        self.restart_node(0)
+        self.connect_nodes(0, 1)
+        if "sender" not in node.listwallets():
+            node.loadwallet("sender")
+        sender = node.get_wallet_rpc("sender")
+        missed_mempool = receiver.sendtoaddress(group0, Decimal("0.5"))
+        self.sync_all()
         sender.walletpassphrase("public functional-test password", 600)
-        sender.rescanblockchain()
+        sender.walletlock()
+        self.wait_until(lambda: not sender.getwalletinfo()["pq_group_catchup_pending"])
+        assert_equal(sender.getwalletinfo()["unlocked_until"], 0)
+        assert sender.gettransaction(missed_confirmed)["confirmations"] > 0
+        assert_equal(sender.gettransaction(missed_mempool)["confirmations"], 0)
+        # Migration survives a full shutdown; no recurring accounting unlock.
+        migrated_balance = sender.getbalance()
+        self.restart_node(0)
+        self.connect_nodes(0, 1)
+        if "sender" not in node.listwallets():
+            node.loadwallet("sender")
+        sender = node.get_wallet_rpc("sender")
+        assert_equal(sender.getwalletinfo()["unlocked_until"], 0)
+        assert not sender.getwalletinfo()["pq_group_authentication_pending"]
+        self.wait_until(lambda: not sender.getwalletinfo()["pq_group_catchup_pending"])
+        assert_equal(sender.getbalance(), migrated_balance)
+        assert sender.gettransaction(missed_confirmed)["confirmations"] > 0
+        assert_equal(sender.gettransaction(missed_mempool)["confirmations"], 0)
+        count = sender.getwalletinfo()["txcount"]
+        sender.walletpassphrase("public functional-test password", 600)
+        sender.walletlock()
+        assert_equal(sender.getwalletinfo()["txcount"], count)
+        sender.walletpassphrase("public functional-test password", 600)
         assert sender.getaddressinfo(group0)["pq_group_authenticated"]
         assert any(coin.get("address") == group0 for coin in sender.listunspent())
         balance = sender.getbalance()
@@ -312,13 +397,39 @@ class MercaWeaveTest(BitcoinTestFramework):
         node.restorewallet("restored", str(backup))
         restored = node.get_wallet_rpc("restored")
         restored.walletpassphrase("public functional-test password", 600)
-        restored.rescanblockchain()
+        restored.walletlock()
+        self.wait_until(lambda: not restored.getwalletinfo()["pq_group_catchup_pending"])
+        restored.walletpassphrase("public functional-test password", 600)
         assert_equal(restored.getbalance(), balance)
         assert restored.getaddressinfo(group0)["pq_group_authenticated"]
         issued = restored.getnewmercaweaveaddress()
         assert_equal(restored.getaddressinfo(issued)["pq_address_index"], 2)
         assert_equal(restored.getaddressinfo(issued)["pq_group_index"], 1)
         assert_equal(node.verifychain(4, 0), True)
+        node.unloadwallet("restored")
+        with sqlite3.connect(node.wallets_path / "restored" / "wallet.dat") as db:
+            key, value = next((key, value) for key, value in db.execute("SELECT key, value FROM main")
+                              if b"mercaturapqgrouprecords" in key)
+            changed = bytearray(value)
+            changed[-1] ^= 1
+            db.execute("UPDATE main SET value=? WHERE key=?", (bytes(changed), key))
+        # A changed signed record fails before ownership or history is exposed.
+        assert_raises_rpc_error(-4, "Wallet loading failed", node.loadwallet, "restored")
+        # Legacy corruption still distinguishes a correct passphrase from bad
+        # metadata; it must never be signed into a valid monitoring certificate.
+        with sqlite3.connect(node.wallets_path / "restored" / "wallet.dat") as db:
+            keys = [key for key, in db.execute("SELECT key FROM main") if b"mercaturapqgroupmonitoring" in key]
+            assert_equal(len(keys), 1)
+            db.execute("DELETE FROM main WHERE key=?", (keys[0],))
+        node.loadwallet("restored")
+        restored = node.get_wallet_rpc("restored")
+        assert_raises_rpc_error(-4, "PQ group metadata authentication failed", restored.walletpassphrase,
+                                "public functional-test password", 60)
+        assert_equal(restored.getwalletinfo()["unlocked_until"], 0)
+        assert_raises_rpc_error(-4, "PQ group metadata authentication failed", restored.walletpassphrasechange,
+                                "public functional-test password", "replacement")
+        assert not restored.getaddressinfo(group0)["ismine"]
+        assert_raises_rpc_error(-14, "passphrase entered was incorrect", restored.walletpassphrase, "wrong", 1)
         self.log.info("Native MercaWeave activation, wallet, PSBT, mining and recovery passed")
 
 

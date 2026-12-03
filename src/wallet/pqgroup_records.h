@@ -43,5 +43,15 @@ struct PQGroupRecords {
     bool StructurallyValid() const;
     mercaweave::H48 Authenticate(std::span<const unsigned char> seed) const;
 };
+
+/** Public monitoring certificate. Its signer must match an independently
+ * recorded native PQ key commitment, never a key supplied by the certificate
+ * alone. Private derivation and the legacy MAC are still checked on unlock. */
+struct PQGroupMonitoring {
+    uint32_t version{1};
+    mercaweave::PublicKey public_key{};
+    mercaweave::Signature signature{};
+    SERIALIZE_METHODS(PQGroupMonitoring, obj) { READWRITE(obj.version, obj.public_key, obj.signature); }
+};
 }
 #endif // BITCOIN_WALLET_PQGROUP_RECORDS_H

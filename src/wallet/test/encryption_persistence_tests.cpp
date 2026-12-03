@@ -496,5 +496,74 @@ BOOST_FIXTURE_TEST_CASE(address_book_failure_preserves_issuance, AddressBookSetu
     }
 }
 
+
+BOOST_FIXTURE_TEST_CASE(group_monitoring_migration_is_atomic_and_public_only, AddressBookSetup)
+{
+    const std::vector<std::pair<EncryptionFault, std::string>> faults{
+        {EncryptionFault::BEGIN, {}},
+        {EncryptionFault::WRITE, DBKeys::PQGROUP_RECORDS},
+        {EncryptionFault::WRITE, DBKeys::PQGROUP_MONITORING},
+        {EncryptionFault::WRITE, DBKeys::FLAGS},
+        {EncryptionFault::COMMIT, {}},
+    };
+    for (size_t i = 0; i < faults.size(); ++i) {
+        const auto path = m_path_root / fs::u8path("monitoring-" + std::to_string(i));
+        auto database = std::make_unique<EncryptionFaultDatabase>(OpenEncryptionDatabase(path));
+        auto& control = database->control;
+        auto owner = std::make_unique<CWallet>(m_node.chain.get(), "group-only-monitor", std::move(database));
+        {
+            LOCK(owner->cs_wallet);
+            owner->SetWalletFlag(WALLET_FLAG_DESCRIPTORS | WALLET_FLAG_BLANK_WALLET | WALLET_FLAG_LAST_HARDENED_XPUB_CACHED);
+            BOOST_REQUIRE(owner->InitializeMercaturaPQWallet());
+            BOOST_CHECK_EQUAL(owner->GetMercaturaPQKeyLocatorCount(), 0U);
+            // Failure during first issuance must roll back the newly reserved
+            // native monitoring anchor as well as the grouped range.
+            control.fault = faults[i].first;
+            control.record = faults[i].second;
+            BOOST_CHECK(!owner->GetNewPQGroupDestination("failed"));
+            BOOST_CHECK_EQUAL(owner->GetMercaturaPQKeyLocatorCount(), 0U);
+            BOOST_CHECK_EQUAL(owner->GetMercaturaPQState().next_internal_index, 0U);
+            BOOST_CHECK(owner->GetPQGroupScripts().empty());
+            BOOST_CHECK(!owner->GetDatabase().MakeBatch()->Exists(DBKeys::PQGROUP_MONITORING));
+        }
+        const auto destination = owner->GetNewPQGroupDestination("verified");
+        BOOST_REQUIRE(destination);
+        BOOST_REQUIRE(owner->EncryptWallet(OLD_PASSPHRASE));
+        BOOST_REQUIRE(owner->GetDatabase().MakeBatch()->Erase(DBKeys::PQGROUP_MONITORING));
+        owner.reset();
+
+        auto migration_database = std::make_unique<EncryptionFaultDatabase>(OpenEncryptionDatabase(path));
+        auto& migration_control = migration_database->control;
+        auto legacy = std::make_unique<CWallet>(m_node.chain.get(), "legacy-monitor", std::move(migration_database));
+        bilingual_str error;
+        std::vector<bilingual_str> warnings;
+        BOOST_REQUIRE(legacy->PopulateWalletFromDB(error, warnings) == DBErrors::LOAD_OK);
+        BOOST_CHECK(legacy->PQGroupAuthenticationPending());
+        migration_control.fault = faults[i].first;
+        migration_control.record = faults[i].second;
+        BOOST_CHECK_THROW(legacy->Unlock(OLD_PASSPHRASE), std::runtime_error);
+        BOOST_CHECK(legacy->IsLocked());
+        BOOST_CHECK(!legacy->PQGroupUnlockFailed());
+        BOOST_CHECK(legacy->PQGroupAuthenticationPending());
+        BOOST_CHECK(!WITH_LOCK(legacy->cs_wallet, return legacy->HasMercaturaPQPlaintextSeed()));
+        BOOST_CHECK(!legacy->GetDatabase().MakeBatch()->Exists(DBKeys::PQGROUP_MONITORING));
+        BOOST_REQUIRE(legacy->Unlock(OLD_PASSPHRASE));
+        BOOST_REQUIRE(legacy->Lock());
+        legacy.reset();
+
+        CWallet restarted(m_node.chain.get(), "migrated-monitor", OpenEncryptionDatabase(path));
+        BOOST_REQUIRE(restarted.PopulateWalletFromDB(error, warnings) == DBErrors::LOAD_OK);
+        BOOST_CHECK(restarted.IsLocked());
+        BOOST_CHECK(!restarted.PQGroupAuthenticationPending());
+        BOOST_CHECK(restarted.IsMine(*destination));
+        BOOST_CHECK(!restarted.GetNewPQGroupDestination("locked"));
+        LOCK(restarted.cs_wallet);
+        BOOST_CHECK(!restarted.HasMercaturaPQPlaintextSeed());
+        BOOST_CHECK_EQUAL(restarted.GetMercaturaPQKeyLocatorCount(), 1U);
+        BOOST_CHECK_EQUAL(restarted.GetMercaturaPQState().next_internal_index, 1U);
+        BOOST_CHECK(!restarted.GetDatabase().MakeBatch()->Exists(DBKeys::MERCATURA_PQ_SEED));
+    }
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 } // namespace wallet

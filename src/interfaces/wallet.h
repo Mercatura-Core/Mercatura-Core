@@ -196,6 +196,8 @@ public:
 
     //! Get list of all wallet transactions.
     virtual std::set<WalletTx> getWalletTxs() = 0;
+    //! Read a complete transaction snapshot without waiting for the wallet lock.
+    virtual bool tryGetWalletTxs(std::set<WalletTx>& txs) = 0;
 
     //! Try to read transaction status and its wallet-tip snapshot without waiting.
     virtual bool tryGetTxStatus(const Txid& txid,
@@ -318,6 +320,10 @@ public:
     using TransactionChangedFn = std::function<void(const Txid& txid, ChangeType status)>;
     virtual std::unique_ptr<Handler> handleTransactionChanged(TransactionChangedFn fn) = 0;
 
+    //! Register handler for authenticated public ownership changes.
+    using OwnershipChangedFn = std::function<void()>;
+    virtual std::unique_ptr<Handler> handleOwnershipChanged(OwnershipChangedFn fn) = 0;
+
     //! Register handler for keypool changed messages.
     using CanGetAddressesChangedFn = std::function<void()>;
     virtual std::unique_ptr<Handler> handleCanGetAddressesChanged(CanGetAddressesChangedFn fn) = 0;
@@ -383,13 +389,16 @@ struct WalletAddress
 //! Collection of wallet balances.
 struct WalletBalances
 {
+    bool authentication_pending{false};
+    bool catchup_pending{false};
     CAmount balance = 0;
     CAmount unconfirmed_balance = 0;
     CAmount immature_balance = 0;
 
     bool balanceChanged(const WalletBalances& prev) const
     {
-        return balance != prev.balance || unconfirmed_balance != prev.unconfirmed_balance ||
+        return authentication_pending != prev.authentication_pending || catchup_pending != prev.catchup_pending ||
+               balance != prev.balance || unconfirmed_balance != prev.unconfirmed_balance ||
                immature_balance != prev.immature_balance;
     }
 };

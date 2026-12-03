@@ -53,6 +53,7 @@ private:
     ClientModel* clientModel{nullptr};
     WalletModel* walletModel{nullptr};
     bool m_privacy{false};
+    bool m_chain_sync_pending{true};
 
     const PlatformStyle* m_platform_style;
 

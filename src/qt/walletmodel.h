@@ -162,6 +162,7 @@ private:
     std::unique_ptr<interfaces::Wallet> m_wallet;
     std::unique_ptr<interfaces::Handler> m_handler_unload;
     std::unique_ptr<interfaces::Handler> m_handler_status_changed;
+    std::unique_ptr<interfaces::Handler> m_handler_ownership_changed;
     std::unique_ptr<interfaces::Handler> m_handler_address_book_changed;
     std::unique_ptr<interfaces::Handler> m_handler_transaction_changed;
     std::unique_ptr<interfaces::Handler> m_handler_show_progress;
@@ -198,6 +199,9 @@ Q_SIGNALS:
     // Encryption status of wallet changed
     void encryptionStatusChanged();
 
+    // Authenticated ownership is available, including while locked.
+    void ownershipChanged();
+
     // Signal emitted when wallet needs to be unlocked
     // It is valid behaviour for listeners to keep the wallet locked after this signal;
     // this means that the unlocking failed or was cancelled.
@@ -226,6 +230,7 @@ public Q_SLOTS:
 
     /* Wallet status might have changed */
     void updateStatus();
+    void updateOwnership();
     /* New transaction, or transaction changed status */
     void updateTransaction();
     /* New, updated or removed address book entry */

@@ -841,6 +841,7 @@ bool CWallet::Unlock(const SecureString& strWalletPassphrase)
 
     {
         LOCK(cs_wallet);
+        m_pq_group_unlock_failed = false;
         for (const auto& [_, master_key] : mapMasterKeys)
         {
             if (!DecryptMasterKey(strWalletPassphrase, master_key, plain_master_key)) {
@@ -860,6 +861,7 @@ bool CWallet::ChangeWalletPassphrase(const SecureString& strOldWalletPassphrase,
 {
     LOCK2(m_relock_mutex, cs_wallet);
     if (error) *error = {};
+    m_pq_group_unlock_failed = false;
     const bool was_locked{IsLocked()};
     // In particular, a failed write must not leave a previously locked wallet
     // unlocked with its decrypted PQ seed still available.
@@ -879,7 +881,12 @@ bool CWallet::ChangeWalletPassphrase(const SecureString& strOldWalletPassphrase,
     CKeyingMaterial plain_master_key;
     for (auto& [master_key_id, master_key] : mapMasterKeys) {
         if (!DecryptMasterKey(strOldWalletPassphrase, master_key, plain_master_key)) return false;
-        if (!Unlock(plain_master_key)) continue;
+        if (!Unlock(plain_master_key)) {
+            if (m_pq_group_unlock_failed) {
+                return fail("PQ group metadata authentication failed. Wallet remains locked; restore verified wallet metadata from a trusted backup.");
+            }
+            continue;
+        }
 
         CMasterKey replacement{master_key};
         if (!EncryptMasterKey(strNewWalletPassphrase, plain_master_key, replacement)) {
@@ -1367,7 +1374,8 @@ CWalletTx* CWallet::AddToWallet(CTransactionRef tx, const TxState& state, const 
     WalletLogPrintf("AddToWallet %s  %s%s %s\n", hash.ToString(), (fInsertedNew ? "new" : ""), (fUpdated ? "update" : ""), TxStateString(state));
 
     // Write to disk
-    if (fInsertedNew || fUpdated)
+    const bool replay = (m_pq_group_replaying && rescanning_old_block) || m_pq_group_replaying_mempool;
+    if (fInsertedNew || fUpdated || replay)
         if (!batch.WriteTx(wtx))
             return nullptr;
 
@@ -1376,6 +1384,10 @@ CWalletTx* CWallet::AddToWallet(CTransactionRef tx, const TxState& state, const 
 
     // Cache the outputs that belong to the wallet
     RefreshTXOsFromTx(wtx);
+
+    // Replayed history is published as an ownership snapshot. Concurrent live
+    // payments, including ordinary witness-v2 payments, keep their notifications.
+    if (replay) return &wtx;
 
     // Notify UI of new or updated transaction
     NotifyTransactionChanged(hash, fInsertedNew ? CT_NEW : CT_UPDATED);
@@ -2133,7 +2145,7 @@ int64_t CWallet::RescanFromTime(int64_t startTime, const WalletRescanReserver& r
  * the main chain after to the addition of any new keys you want to detect
  * transactions for.
  */
-CWallet::ScanResult CWallet::ScanForWalletTransactions(const uint256& start_block, int start_height, std::optional<int> max_height, const WalletRescanReserver& reserver, bool fUpdate, const bool save_progress)
+CWallet::ScanResult CWallet::ScanForWalletTransactions(const uint256& start_block, int start_height, std::optional<int> max_height, const WalletRescanReserver& reserver, bool fUpdate, const bool save_progress, const bool show_progress)
 {
     constexpr auto INTERVAL_TIME{60s};
     auto current_time{reserver.now()};
@@ -2151,7 +2163,7 @@ CWallet::ScanResult CWallet::ScanForWalletTransactions(const uint256& start_bloc
                     fast_rescan_filter ? "fast variant using block filters" : "slow variant inspecting all blocks");
 
     fAbortRescan = false;
-    ShowProgress(strprintf("[%s] %s", DisplayName(), _("Rescanning…")), 0); // show rescan progress in GUI as dialog or on splashscreen, if rescan required on startup (e.g. due to corruption)
+    if (show_progress) ShowProgress(strprintf("[%s] %s", DisplayName(), _("Rescanning…")), 0); // show rescan progress in GUI as dialog or on splashscreen, if rescan required on startup (e.g. due to corruption)
     uint256 tip_hash = WITH_LOCK(cs_wallet, return GetLastBlockHash());
     uint256 end_hash = tip_hash;
     if (max_height) chain().findAncestorByHeight(tip_hash, *max_height, FoundBlock().hash(end_hash));
@@ -2165,7 +2177,7 @@ CWallet::ScanResult CWallet::ScanForWalletTransactions(const uint256& start_bloc
         } else { // avoid divide-by-zero for single block scan range (i.e. start and stop hashes are equal)
             m_scanning_progress = 0;
         }
-        if (block_height % 100 == 0 && progress_end - progress_begin > 0.0) {
+        if (show_progress && block_height % 100 == 0 && progress_end - progress_begin > 0.0) {
             ShowProgress(strprintf("[%s] %s", DisplayName(), _("Rescanning…")), std::max(1, std::min(99, (int)(m_scanning_progress * 100))));
         }
 
@@ -2271,7 +2283,7 @@ CWallet::ScanResult CWallet::ScanForWalletTransactions(const uint256& start_bloc
         WalletLogPrintf("Scanning current mempool transactions.\n");
         WITH_LOCK(cs_wallet, chain().requestMempoolTransactions(*this));
     }
-    ShowProgress(strprintf("[%s] %s", DisplayName(), _("Rescanning…")), 100); // hide progress dialog in GUI
+    if (show_progress) ShowProgress(strprintf("[%s] %s", DisplayName(), _("Rescanning…")), 100); // hide progress dialog in GUI
     if (block_height && fAbortRescan) {
         WalletLogPrintf("Rescan aborted at block %d. Progress=%f\n", block_height, progress_current);
         result.status = ScanResult::USER_ABORT;
@@ -4762,6 +4774,70 @@ const CAddressBookData* CWallet::FindAddressBookEntry(const CTxDestination& dest
     return &address_book_it->second;
 }
 
+// The cursor is separate from the ordinary wallet tip: pending ownership must
+// never advance it. No private key material is used by this worker.
+void CWallet::CatchUpPQGroups()
+{
+    WalletRescanReserver reserver(*this);
+    uint256 start_hash, end_hash;
+    int start, end;
+    {
+        LOCK(cs_wallet);
+        if (!HaveChain() || !m_pq_group_verified || !m_pq_group_catchup_pending ||
+            m_pq_group_replaying || m_last_block_processed_height < 0 || !reserver.reserve()) return;
+        const int tip = GetLastBlockHeight();
+        start = m_pq_group_catchup_locator.IsNull()
+            ? std::max(0, Params().GetConsensus().nMercaWeaveHeight.value_or(0) - 1)
+            : chain().findLocatorFork(m_pq_group_catchup_locator).value_or(0);
+        start = std::min(start, tip);
+        end = std::min(start + 127, tip);
+        if (!chain().findAncestorByHeight(GetLastBlockHash(), start, FoundBlock().hash(start_hash)) ||
+            !chain().findAncestorByHeight(GetLastBlockHash(), end, FoundBlock().hash(end_hash))) return;
+        m_pq_group_replaying = true;
+    }
+    try {
+        const auto result = ScanForWalletTransactions(start_hash, start, end, reserver,
+            /*fUpdate=*/true, /*save_progress=*/false, /*show_progress=*/false);
+        LOCK(cs_wallet);
+        CBlockLocator locator;
+        uint256 active_end;
+        const bool complete = result.status == ScanResult::SUCCESS &&
+            result.last_scanned_block == end_hash &&
+            chain().findAncestorByHeight(GetLastBlockHash(), end, FoundBlock().hash(active_end)) &&
+            active_end == end_hash && chain().findBlock(end_hash, FoundBlock().locator(locator));
+        if (complete) {
+            // Transactions are durable before advancing this boundary. A crash
+            // before the cursor write merely replays idempotent wallet inserts.
+            if (!WalletBatch(GetDatabase()).WritePQGroupCatchup(locator)) {
+                throw std::runtime_error("Unable to persist PQ group recovery cursor");
+            }
+            m_pq_group_catchup_locator = locator;
+            m_pq_group_catchup_error.clear();
+            if (end == GetLastBlockHeight()) {
+                // cs_wallet excludes live callbacks while this synchronous
+                // enumeration is marked as historical replay.
+                m_pq_group_replaying_mempool = true;
+                chain().requestMempoolTransactions(*this);
+                m_pq_group_replaying_mempool = false;
+                m_pq_group_catchup_pending = false;
+            }
+        } else {
+            m_pq_group_catchup_error = result.status == ScanResult::FAILURE
+                ? "PQ group catch-up incomplete: required blocks unavailable (possibly pruned). Restore block data to continue."
+                : "PQ group catch-up interrupted; recovery will retry.";
+        }
+        m_pq_group_replaying = false;
+        MarkDirty();
+        NotifyOwnershipChanged();
+    } catch (const std::exception& error) {
+        LOCK(cs_wallet);
+        m_pq_group_replaying = false;
+        m_pq_group_replaying_mempool = false;
+        m_pq_group_catchup_error = error.what();
+        NotifyOwnershipChanged();
+    }
+}
+
 void CWallet::postInitProcess()
 {
     // Add wallet transactions that aren't already in a block to mempool
@@ -4877,7 +4953,20 @@ bool CWallet::Unlock(
             }
         }
 
-        if (!AuthenticatePQGroups(pq_master_seed)) {
+        bool groups_authenticated;
+        try {
+            groups_authenticated = AuthenticatePQGroups(pq_master_seed);
+        } catch (...) {
+            // A migration/storage failure must not retain an earlier unlock.
+            if (!m_mercatura_pq_master_seed.empty())
+                memory_cleanse(m_mercatura_pq_master_seed.data(), m_mercatura_pq_master_seed.size());
+            m_mercatura_pq_master_seed.clear();
+            if (!vMasterKey.empty()) memory_cleanse(vMasterKey.data(), vMasterKey.size());
+            vMasterKey.clear();
+            throw;
+        }
+        if (!groups_authenticated) {
+            m_pq_group_unlock_failed = true;
             if (!m_mercatura_pq_master_seed.empty())
                 memory_cleanse(m_mercatura_pq_master_seed.data(),m_mercatura_pq_master_seed.size());
             m_mercatura_pq_master_seed.clear();
@@ -6300,6 +6389,10 @@ void CWallet::WriteBestBlock() const
 
         if (!loc.IsNull()) {
             WalletBatch batch(GetDatabase());
+            if (m_pq_group_verified && !m_pq_group_catchup_pending &&
+                !batch.WritePQGroupCatchup(loc)) {
+                throw std::runtime_error("Unable to persist PQ group recovery cursor");
+            }
             batch.WriteBestBlock(loc);
         }
     }

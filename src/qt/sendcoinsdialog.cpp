@@ -157,6 +157,7 @@ void SendCoinsDialog::setModel(WalletModel *_model)
             if (model->getOptionsModel()) disconnect(model->getOptionsModel(), nullptr, this, nullptr);
         }
         m_coin_control = std::make_unique<CCoinControl>();
+        m_change_authentication_pending = false;
     }
     this->model = _model;
     updateCoinControlState();
@@ -176,6 +177,16 @@ void SendCoinsDialog::setModel(WalletModel *_model)
     if(_model && _model->getOptionsModel())
     {
         connect(_model, &WalletModel::balanceChanged, this, &SendCoinsDialog::setBalance);
+        connect(_model, &WalletModel::ownershipChanged, this, [this] {
+            // Revalidate authenticated change without prompting for unrelated
+            // foreign addresses during an asynchronous ownership refresh.
+            const auto dest = DecodeDestination(ui->lineEditCoinControlChange->text().toStdString());
+            if (m_change_authentication_pending && ui->checkBoxCoinControlChange->isChecked() &&
+                model->wallet().isSpendable(dest)) {
+                coinControlChangeEdited(ui->lineEditCoinControlChange->text());
+            }
+            coinControlUpdateLabels();
+        });
         connect(_model->getOptionsModel(), &OptionsModel::displayUnitChanged, this, &SendCoinsDialog::refreshBalance);
         refreshBalance();
 
@@ -1036,6 +1047,7 @@ void SendCoinsDialog::coinControlChangeChecked(int state)
 {
     if (state == Qt::Unchecked)
     {
+        m_change_authentication_pending = false;
         m_coin_control->destChange = CNoDestination();
         ui->labelCoinControlChangeLabel->clear();
     }
@@ -1049,6 +1061,7 @@ void SendCoinsDialog::coinControlChangeChecked(int state)
 // Coin Control: custom change address changed
 void SendCoinsDialog::coinControlChangeEdited(const QString& text)
 {
+    m_change_authentication_pending = false;
     if (model && model->getAddressTableModel())
     {
         // Default to no change address until verified
@@ -1068,7 +1081,8 @@ void SendCoinsDialog::coinControlChangeEdited(const QString& text)
         else // Valid address
         {
             if (model->wallet().isPQGroupPending(dest)) {
-                ui->labelCoinControlChangeLabel->setText(tr("Unlock the wallet to authenticate this change address"));
+                m_change_authentication_pending = true;
+                ui->labelCoinControlChangeLabel->setText(tr("Warning: Unknown change address"));
             } else if (!model->wallet().isSpendable(dest)) {
                 ui->labelCoinControlChangeLabel->setText(tr("Warning: Unknown change address"));
 
