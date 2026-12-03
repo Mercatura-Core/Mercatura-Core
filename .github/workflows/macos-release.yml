@@ -1,10 +1,10 @@
-name: macOS v1.0.1 Release Packages
+name: macOS v1.0.2 Release Packages
 
 on:
   workflow_dispatch:
 # Manual packaging only: uploads artifacts; does not publish a release or tags.
 # The same workflow path is registered on the default branch (v1.0.0).
-# Dispatch with ref v1.0.1 to use this configuration.
+# Dispatch with ref v1.0.2 to use this configuration.
 permissions:
   contents: read
 
@@ -14,7 +14,7 @@ defaults:
 
 jobs:
   macos-release:
-    name: macOS ${{ matrix.arch }} v1.0.1
+    name: macOS ${{ matrix.arch }} v1.0.2
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 180
     strategy:
@@ -26,19 +26,19 @@ jobs:
           - runner: macos-15-intel
             arch: x86_64
     env:
-      PACKAGE: Mercatura-Core-v1.0.1-macos-${{ matrix.arch }}.zip
+      PACKAGE: Mercatura-Core-v1.0.2-macos-${{ matrix.arch }}.zip
       EXPECTED_ARCH: ${{ matrix.arch }}
 
     steps:
       - name: Checkout approved release source
         uses: actions/checkout@v6
         with:
-          ref: f7c7e0ecbda217483e38f9e722eb573b99d6dda1
+          ref: 83ead530921c22eb01eb4b17048a9218bb848199
           persist-credentials: false
 
       - name: Verify approved release source and native runner
         run: |
-          test "$(git rev-parse HEAD)" = "f7c7e0ecbda217483e38f9e722eb573b99d6dda1"
+          test "$(git rev-parse HEAD)" = "83ead530921c22eb01eb4b17048a9218bb848199"
           test "$(uname -s)" = "Darwin"
           test "$(uname -m)" = "$EXPECTED_ARCH"
 
@@ -112,7 +112,7 @@ jobs:
               metadata = plistlib.load(stream)
           for key in ('CFBundleShortVersionString', 'CFBundleVersion',
                       'CFBundleGetInfoString', 'MercaturaApplicationVersion'):
-              assert metadata[key] == '1.0.1', (key, metadata[key])
+              assert metadata[key] == '1.0.2', (key, metadata[key])
           assert metadata['CFBundleExecutable'] == executable.name
           assert metadata['CFBundleIdentifier'] == 'org.mercaturacore.mercatura-qt'
           assert metadata['CFBundlePackageType'] == 'APPL'
@@ -164,7 +164,7 @@ jobs:
                       f'Unbundled dependency: {binary}: {name}')
                   assert dependency in commands_by_binary, f'Not a validated Mach-O: {dependency}'
               print(f'Validated architecture and bundled dependencies: {binary.relative_to(app)}')
-          print('Bundle metadata: Mercatura Core 1.0.1')
+          print('Bundle metadata: Mercatura Core 1.0.2')
           PY
           codesign --verify --deep --strict --verbose=2 'package-check/Mercatura Core.app'
           python3 - <<'PY'
@@ -251,9 +251,9 @@ jobs:
       - name: Upload macOS release package and checksum
         uses: actions/upload-artifact@v4
         with:
-          name: Mercatura-Core-v1.0.1-macos-${{ matrix.arch }}
+          name: Mercatura-Core-v1.0.2-macos-${{ matrix.arch }}
           path: |
-            Mercatura-Core-v1.0.1-macos-${{ matrix.arch }}.zip
-            Mercatura-Core-v1.0.1-macos-${{ matrix.arch }}.zip.sha256
+            Mercatura-Core-v1.0.2-macos-${{ matrix.arch }}.zip
+            Mercatura-Core-v1.0.2-macos-${{ matrix.arch }}.zip.sha256
           if-no-files-found: error
           retention-days: 7
