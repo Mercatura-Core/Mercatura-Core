@@ -10,6 +10,7 @@
 #include <rpc/request.h>
 #include <rpc/server.h>
 #include <streams.h>
+#include <tinyformat.h>
 #include <util/translation.h>
 #include <wallet/sqlite.h>
 #include <wallet/context.h>
@@ -507,7 +508,7 @@ BOOST_FIXTURE_TEST_CASE(group_monitoring_migration_is_atomic_and_public_only, Ad
         {EncryptionFault::COMMIT, {}},
     };
     for (size_t i = 0; i < faults.size(); ++i) {
-        const auto path = m_path_root / fs::u8path("monitoring-" + std::to_string(i));
+        const auto path = m_path_root / fs::u8path(strprintf("monitoring-%d", i));
         auto database = std::make_unique<EncryptionFaultDatabase>(OpenEncryptionDatabase(path));
         auto& control = database->control;
         auto owner = std::make_unique<CWallet>(m_node.chain.get(), "group-only-monitor", std::move(database));
