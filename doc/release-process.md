@@ -1,4 +1,4 @@
-# Mercatura v1.0.0 release qualification
+# Mercatura v1.0.2 release preparation
 
 This is the current Mercatura procedure. The [upstream process](release-process-upstream.md)
 is retained as historical tooling guidance, not authority to update Mercatura
@@ -19,11 +19,13 @@ normal dependency paths/toolchain. A stale build cache with the testnet-only
 option enabled must not be reused as a mainnet package. PQ transport remains
 mandatory on mainnet; the deprecated testnet enforcement option does not relax it.
 
-Mercatura's public application version is `MERCATURA_VERSION`/`1.0.0` in CLI,
-P2P subversion, RPC `getnetworkinfo.version` (10000), Windows resources, installer
+Mercatura's public application version is `MERCATURA_VERSION`/`1.0.2` in CLI,
+P2P subversion, RPC `getnetworkinfo.version` (10002), Windows resources, installer
 and macOS plist. The upstream `CLIENT_VERSION`/CMake project version remains an
-internal compatibility/database value; do not lower it to 1.0.0 or rewrite wallet
-versioning. Protocol version and wallet database version are separate identities.
+internal compatibility/database value at 31.1.0; do not lower it to the public
+application version or rewrite wallet versioning. Preserve protocol versions,
+database versions and copyright year. Protocol version and wallet database
+version are separate identities.
 
 The assumption-abort option enables the existing assertion-gated dynamic test
 determinism used by long synthetic mainnet unit histories. Ordinary node processes
@@ -51,21 +53,43 @@ difficulty, authorization, test selection or timeouts.
 CUDA/OpenCL are optional build/device paths. A CPU qualification does not certify
 GPU execution; this phase must not start GPU mining. Document which backend each
 candidate contains. Existing signed/public testnet packages and the pinned historical
-macOS testnet workflow are not v1.0.0 mainnet build recipes.
+macOS testnet workflow are not v1.0.2 mainnet build recipes. The separate macOS
+packaging workflow remains pinned to v1.0.1 until dedicated packaging preparation
+is approved. Do not use it unchanged to produce v1.0.2 artifacts.
 
 ## Validation and packaging
 
-Run focused checks after each change, then obtain authorization for the final
-private CI matrix on the exact final revision. Require Linux, Windows and macOS
-build/test results, wallet backup/restore, v2/v3 signing and PQ transport. Keep
-negative tests intact. Investigate cache, resource, toolchain and repository settings
-before treating a CI exit code as a production defect.
+The wallet implementation has completed operator-reported native Windows manual
+qualification (13/13 checks) and all six local functional suites. The
+[recovery document](mercaweave-backup-recovery.md) records the coverage, source
+parity and test-only custody sequencing correction. Preserve this qualified
+production implementation. Do not unnecessarily repeat the completed suites;
+version preparation needs focused application-version and network-identity checks.
 
-The default witness-ingress functional deliberately mines three real mainnet
-children. At the permanent starting difficulty this is expensive and stochastic;
-it was not run during Phases 3–5. Plan that gate explicitly before final CI. Do not
-silently skip it, weaken difficulty, or claim regtest coverage is its execution.
-Current shared-path unit coverage and independent genesis checks are separate evidence.
+The upcoming release CI qualification consists only of the existing eight jobs
+in `.github/workflows/ci.yml`:
+
+1. Runner selection metadata.
+2. Linux native x86_64, headless.
+3. Windows x86_64 UCRT cross-compile.
+4. macOS ARM64 cross-compile.
+5. macOS Intel x86_64 cross-compile.
+6. macOS native ARM64.
+7. Windows native x86_64 MSVC.
+8. Lint.
+
+After explicit push authorization, push the approved source only to `project` on
+the existing `v1.0.1` branch. The branch push triggers standard CI. Do not open a
+pull request: the current path filters would also trigger extended native-mining
+and MercaWeave qualification workflows. Do not dispatch extra workflows or poll
+CI automatically; the owner monitors all eight jobs manually. Preserve the
+existing CI configuration and negative tests.
+
+Do not begin release packaging until all eight jobs pass. Tags, a v1.0.2 branch,
+release packaging and publication still require their own approval. Investigate
+cache, resource, toolchain and repository settings before treating a CI exit code
+as a production defect. Do not weaken difficulty, authorization or test selection
+to obtain a passing result.
 
 Generate current manpages from the matching rebuilt binaries. Use a disposable
 configuration/datadir for help/version probes. Check `mercaturad`, `mercatura-cli`
