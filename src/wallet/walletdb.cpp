@@ -1514,7 +1514,7 @@ DBErrors WalletBatch::LoadWallet(CWallet* pwallet)
     // Their batches explicitly share this transaction, avoiding nested writers.
     const bool atomic_load = grouped_authentication.has_value();
     if (atomic_load && !TxnBegin()) return DBErrors::CORRUPT;
-    auto finish_loading = [&]() -> DBErrors {
+    auto finish_loading = [&]() EXCLUSIVE_LOCKS_REQUIRED(pwallet->cs_wallet) -> DBErrors {
         if ((!has_last_client || last_client != CLIENT_VERSION) && !WriteVersion(CLIENT_VERSION))
             return DBErrors::LOAD_FAIL;
         if (any_unordered) {
