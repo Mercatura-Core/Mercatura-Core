@@ -76,12 +76,12 @@ downgrade, a restored forward-compatible certificate, or recovery from unrelated
 corruption. New authenticated forward-recovery machinery remains deferred.
 
 The prior evidence is preserved at
-[discovery-report.txt](../../artifacts/blocker-discovery/discovery-report.txt),
-[released sequence](../../artifacts/blocker-discovery/encrypted-released-results-v3.json),
-and [post-unlock/rescan recovery](../../artifacts/blocker-discovery/encrypted-released-recovery-results.json).
+`artifacts/blocker-discovery/discovery-report.txt`,
+released sequence (`artifacts/blocker-discovery/encrypted-released-results-v3.json`),
+and post-unlock/rescan recovery (`artifacts/blocker-discovery/encrypted-released-recovery-results.json`).
 The corresponding local harnesses are
-[encrypted_released_workflow_v3.py](../../artifacts/blocker-discovery/encrypted_released_workflow_v3.py)
-and [encrypted_released_recovery.py](../../artifacts/blocker-discovery/encrypted_released_recovery.py).
+`artifacts/blocker-discovery/encrypted_released_workflow_v3.py`
+and `artifacts/blocker-discovery/encrypted_released_recovery.py`.
 These paths describe retained local evidence; they are not newly executed tests
 or a permanent historical CI lane.
 
