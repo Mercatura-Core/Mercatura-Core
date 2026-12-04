@@ -1467,7 +1467,7 @@ DBErrors WalletBatch::LoadWallet(CWallet* pwallet)
                 EXCLUSIVE_LOCKS_REQUIRED(wallet->cs_wallet) {
                 PQGroupRecords records;
                 value >> records;
-                if (!group_records_required || !key.empty() || !value.empty() || !wallet->LoadPQGroupRecords(records)) {
+                if (!group_records_required || !key.empty() || !value.empty() || !wallet->LoadPQGroupRecords(records, /*defer_authentication=*/true)) {
                     error = "Invalid, duplicate, unauthorized or wrong-network PQ group records";
                     return DBErrors::CORRUPT;
                 }
@@ -1496,36 +1496,62 @@ DBErrors WalletBatch::LoadWallet(CWallet* pwallet)
     if (result != DBErrors::LOAD_OK)
         return result;
 
-    if (!has_last_client || last_client != CLIENT_VERSION) // Update
-        this->WriteVersion(CLIENT_VERSION);
-
-    if (any_unordered)
-        result = pwallet->ReorderTransactions();
-
-    // Upgrade all of the descriptor caches to cache the last hardened xpub
-    // This operation is not atomic, but if it fails, only new entries are added so it is backwards compatible
+    // Every loading cursor has closed. Authenticate and allocate ownership before
+    // inherited upgrades write anything; keep migration and ownership unpublished.
+    std::optional<CWallet::PQGroupAuthentication> grouped_authentication;
     try {
-        pwallet->UpgradeDescriptorCache();
-    } catch (...) {
-        result = DBErrors::CORRUPT;
+        if (pwallet->m_pq_group_records && !pwallet->m_mercatura_pq_master_seed.empty()) {
+            auto prepared = pwallet->PreparePQGroupAuthentication(pwallet->m_mercatura_pq_master_seed);
+            if (!prepared) return DBErrors::CORRUPT;
+            grouped_authentication.emplace(std::move(*prepared));
+        }
+    } catch (const std::exception& e) {
+        pwallet->WalletLogPrintf("PQ group authentication preparation failed: %s\n", e.what());
+        return DBErrors::CORRUPT;
     }
 
-    // Since it was accidentally possible to "encrypt" a wallet with private keys disabled, we should check if this is
-    // such a wallet and remove the encryption key records to avoid any future issues.
-    // Although wallets without private keys should not have *ckey records, we should double check that.
-    // Removing the mkey records is only safe if there are no *ckey records.
-    if (pwallet->IsWalletFlagSet(WALLET_FLAG_DISABLE_PRIVATE_KEYS) && pwallet->HasEncryptionKeys() && !pwallet->HaveCryptedKeys()) {
-        pwallet->WalletLogPrintf("Detected extraneous encryption keys in this wallet without private keys. Removing extraneous encryption keys.\n");
-        for (const auto& [id, _] : pwallet->mapMasterKeys) {
-            if (!EraseMasterKey(id)) {
-                pwallet->WalletLogPrintf("Error: Unable to remove extraneous encryption key '%u'. Wallet corrupt.\n", id);
+    // Keep inherited load-time writes and grouped migration in one transaction.
+    // Their batches explicitly share this transaction, avoiding nested writers.
+    const bool atomic_load = grouped_authentication.has_value();
+    if (atomic_load && !TxnBegin()) return DBErrors::CORRUPT;
+    auto finish_loading = [&]() -> DBErrors {
+        if ((!has_last_client || last_client != CLIENT_VERSION) && !WriteVersion(CLIENT_VERSION))
+            return DBErrors::LOAD_FAIL;
+        if (any_unordered) {
+            const auto reordered = pwallet->ReorderTransactions(this);
+            if (reordered != DBErrors::LOAD_OK) return reordered;
+        }
+        pwallet->UpgradeDescriptorCache(this);
+        if (pwallet->IsWalletFlagSet(WALLET_FLAG_DISABLE_PRIVATE_KEYS) && pwallet->HasEncryptionKeys() && !pwallet->HaveCryptedKeys()) {
+            for (const auto& [id, _] : pwallet->mapMasterKeys) {
+                if (!EraseMasterKey(id)) return DBErrors::CORRUPT;
+            }
+            pwallet->mapMasterKeys.clear();
+        }
+        if (grouped_authentication && grouped_authentication->monitoring &&
+            !pwallet->WritePQGroupMonitoring(*pwallet->m_pq_group_records,
+                *grouped_authentication->monitoring, /*write_records=*/false, this)) return DBErrors::CORRUPT;
+        return DBErrors::LOAD_OK;
+    };
+    try {
+        result = finish_loading();
+        if (atomic_load) {
+            if (result != DBErrors::LOAD_OK || !TxnCommit()) {
+                TxnAbort();
                 return DBErrors::CORRUPT;
             }
         }
-        pwallet->mapMasterKeys.clear();
+    } catch (const std::exception& e) {
+        if (atomic_load) TxnAbort();
+        pwallet->WalletLogPrintf("Wallet load finalization failed: %s\n", e.what());
+        return DBErrors::CORRUPT;
+    } catch (...) {
+        if (atomic_load) TxnAbort();
+        return DBErrors::CORRUPT;
     }
-
-    return result;
+    if (result != DBErrors::LOAD_OK) return result;
+    if (grouped_authentication) pwallet->CommitPQGroupAuthentication(*grouped_authentication, /*persist=*/false);
+    return DBErrors::LOAD_OK;
 }
 
 static bool RunWithinTxn(WalletBatch& batch, std::string_view process_desc, const std::function<bool(WalletBatch&)>& func)

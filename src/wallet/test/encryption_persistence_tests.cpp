@@ -4,6 +4,10 @@
 
 #include <wallet/wallet.h>
 
+#include <chainparams.h>
+#include <crypto/mercatura_pqderive.h>
+#include <support/cleanse.h>
+
 #include <interfaces/chain.h>
 #include <key_io.h>
 #include <rpc/protocol.h>
@@ -30,7 +34,7 @@ namespace {
 
 // Only this test translation unit can install faults. All successful operations
 // are delegated to a real SQLite database, including commit, rollback and reload.
-enum class EncryptionFault { NONE, BEGIN, WRITE, ERASE, COMMIT, ABORT, REWRITE };
+enum class EncryptionFault { NONE, BEGIN, WRITE, WRITE_THROW, ERASE, COMMIT, COMMIT_THROW, ABORT, REWRITE };
 
 struct EncryptionFaultControl {
     EncryptionFault fault{EncryptionFault::NONE};
@@ -68,6 +72,7 @@ class EncryptionFaultBatch : public DatabaseBatch
     }
     bool WriteKey(DataStream&& key, DataStream&& value, bool overwrite) override
     {
+        if (m_control.Fail(EncryptionFault::WRITE_THROW, Type(key))) throw std::runtime_error("Injected wallet write exception");
         if (m_control.Fail(EncryptionFault::WRITE, Type(key))) return false;
         return m_inner->Write(std::span<const std::byte>{key}, std::span<const std::byte>{value}, overwrite);
     }
@@ -86,7 +91,11 @@ public:
     std::unique_ptr<DatabaseCursor> GetNewCursor() override { return m_inner->GetNewCursor(); }
     std::unique_ptr<DatabaseCursor> GetNewPrefixCursor(std::span<const std::byte> prefix) override { return m_inner->GetNewPrefixCursor(prefix); }
     bool TxnBegin() override { return !m_control.Fail(EncryptionFault::BEGIN) && m_inner->TxnBegin(); }
-    bool TxnCommit() override { return !m_control.Fail(EncryptionFault::COMMIT) && m_inner->TxnCommit(); }
+    bool TxnCommit() override
+    {
+        if (m_control.Fail(EncryptionFault::COMMIT_THROW)) throw std::runtime_error("Injected wallet commit exception");
+        return !m_control.Fail(EncryptionFault::COMMIT) && m_inner->TxnCommit();
+    }
     bool TxnAbort() override { return !m_control.Fail(EncryptionFault::ABORT) && m_inner->TxnAbort(); }
     bool HasActiveTxn() override { return m_inner->HasActiveTxn(); }
 };
@@ -505,6 +514,9 @@ BOOST_FIXTURE_TEST_CASE(group_monitoring_migration_is_atomic_and_public_only, Ad
         {EncryptionFault::WRITE, DBKeys::PQGROUP_RECORDS},
         {EncryptionFault::WRITE, DBKeys::PQGROUP_MONITORING},
         {EncryptionFault::WRITE, DBKeys::FLAGS},
+        {EncryptionFault::WRITE, DBKeys::PQGROUP_REQUIRED},
+        {EncryptionFault::WRITE, DBKeys::MERCATURA_PQ_KEY_LOCATOR},
+        {EncryptionFault::WRITE, DBKeys::MERCATURA_PQ_STATE},
         {EncryptionFault::COMMIT, {}},
     };
     for (size_t i = 0; i < faults.size(); ++i) {
@@ -541,7 +553,9 @@ BOOST_FIXTURE_TEST_CASE(group_monitoring_migration_is_atomic_and_public_only, Ad
         BOOST_REQUIRE(legacy->PopulateWalletFromDB(error, warnings) == DBErrors::LOAD_OK);
         BOOST_CHECK(legacy->PQGroupAuthenticationPending());
         migration_control.fault = faults[i].first;
-        migration_control.record = faults[i].second;
+        // Migration only writes the certificate when its native anchor exists.
+        migration_control.record = faults[i].first == EncryptionFault::WRITE
+            ? DBKeys::PQGROUP_MONITORING : faults[i].second;
         BOOST_CHECK_THROW(legacy->Unlock(OLD_PASSPHRASE), std::runtime_error);
         BOOST_CHECK(legacy->IsLocked());
         BOOST_CHECK(!legacy->PQGroupUnlockFailed());
@@ -564,6 +578,292 @@ BOOST_FIXTURE_TEST_CASE(group_monitoring_migration_is_atomic_and_public_only, Ad
         BOOST_CHECK_EQUAL(restarted.GetMercaturaPQState().next_internal_index, 1U);
         BOOST_CHECK(!restarted.GetDatabase().MakeBatch()->Exists(DBKeys::MERCATURA_PQ_SEED));
     }
+}
+
+// Capture every logical record, including unknown records, without exposing keys
+// or seed material in test output.
+static std::map<std::vector<std::byte>, std::vector<std::byte>> LogicalRecords(CWallet& wallet)
+{
+    auto batch = wallet.GetDatabase().MakeBatch();
+    auto cursor = batch->GetNewCursor();
+    DataStream key, value;
+    std::map<std::vector<std::byte>, std::vector<std::byte>> records;
+    while (cursor->Next(key, value) == DatabaseCursor::Status::MORE)
+        records.emplace(std::vector<std::byte>{key.begin(), key.end()}, std::vector<std::byte>{value.begin(), value.end()});
+    return records;
+}
+
+BOOST_FIXTURE_TEST_CASE(group_plaintext_sqlite_migration_boundaries, AddressBookSetup)
+{
+    const std::vector<std::pair<EncryptionFault, std::string>> faults{
+        {EncryptionFault::NONE, {}},
+        {EncryptionFault::BEGIN, {}},
+        {EncryptionFault::WRITE, DBKeys::PQGROUP_MONITORING},
+        {EncryptionFault::WRITE, DBKeys::MERCATURA_PQ_KEY_LOCATOR},
+        {EncryptionFault::WRITE, DBKeys::MERCATURA_PQ_STATE},
+        {EncryptionFault::WRITE, DBKeys::VERSION},
+        {EncryptionFault::WRITE, DBKeys::TX},
+        {EncryptionFault::WRITE, DBKeys::ORDERPOSNEXT},
+        {EncryptionFault::WRITE, DBKeys::FLAGS},
+        {EncryptionFault::COMMIT, {}},
+        {EncryptionFault::WRITE_THROW, DBKeys::PQGROUP_MONITORING},
+        {EncryptionFault::WRITE_THROW, DBKeys::MERCATURA_PQ_KEY_LOCATOR},
+        {EncryptionFault::WRITE_THROW, DBKeys::MERCATURA_PQ_STATE},
+        {EncryptionFault::COMMIT_THROW, {}},
+    };
+    for (size_t i = 0; i < faults.size(); ++i) {
+        const auto path = m_path_root / fs::u8path(strprintf("plaintext-monitoring-%d", i));
+        CTxDestination destination;
+        {
+            CWallet owner(m_node.chain.get(), "legacy-plaintext", OpenEncryptionDatabase(path));
+            LOCK(owner.cs_wallet);
+            owner.SetWalletFlag(WALLET_FLAG_DESCRIPTORS | WALLET_FLAG_BLANK_WALLET);
+            BOOST_REQUIRE(owner.InitializeMercaturaPQWallet());
+            const auto issued = owner.GetNewPQGroupDestination("legacy");
+            BOOST_REQUIRE(issued);
+            destination = *issued;
+            auto batch = owner.GetDatabase().MakeBatch();
+            BOOST_REQUIRE(batch->Erase(DBKeys::PQGROUP_MONITORING));
+            BOOST_REQUIRE(batch->ErasePrefix((DataStream{} << DBKeys::MERCATURA_PQ_KEY_LOCATOR)));
+            auto state = owner.GetMercaturaPQState();
+            state.next_internal_index = 0;
+            BOOST_REQUIRE(batch->Write(DBKeys::MERCATURA_PQ_STATE, state));
+            BOOST_REQUIRE(batch->Write(DBKeys::VERSION, int{10000}));
+            CMutableTransaction transaction;
+            transaction.vin.emplace_back(COutPoint{Txid::FromUint256(uint256::ONE), 0});
+            transaction.vout.emplace_back(100, GetScriptForDestination(destination));
+            CWalletTx wtx{MakeTransactionRef(transaction), TxStateInactive{}};
+            wtx.nOrderPos = -1;
+            BOOST_REQUIRE(WalletBatch(owner.GetDatabase()).WriteTx(wtx));
+        }
+        auto database = std::make_unique<EncryptionFaultDatabase>(OpenEncryptionDatabase(path));
+        auto& control = database->control;
+        auto legacy = std::make_unique<CWallet>(m_node.chain.get(), "plaintext", std::move(database));
+        const auto before = LogicalRecords(*legacy);
+        control.fault = faults[i].first;
+        control.record = faults[i].second;
+        bilingual_str error;
+        std::vector<bilingual_str> warnings;
+        const auto result = legacy->PopulateWalletFromDB(error, warnings);
+        if (faults[i].first != EncryptionFault::NONE) {
+            BOOST_CHECK(result != DBErrors::LOAD_OK);
+            BOOST_CHECK_EQUAL(control.hits, 1U);
+            BOOST_CHECK(LogicalRecords(*legacy) == before);
+            BOOST_CHECK(legacy->GetPQGroupScripts().empty());
+            BOOST_CHECK_EQUAL(WITH_LOCK(legacy->cs_wallet, return legacy->GetMercaturaPQKeyLocatorCount()), 0U);
+        } else {
+            BOOST_REQUIRE(result == DBErrors::LOAD_OK);
+            BOOST_CHECK(legacy->IsMine(destination));
+        }
+        legacy.reset();
+        CWallet restarted(m_node.chain.get(), "restart", OpenEncryptionDatabase(path));
+        BOOST_REQUIRE(restarted.PopulateWalletFromDB(error, warnings) == DBErrors::LOAD_OK);
+        BOOST_CHECK(restarted.IsMine(destination));
+        LOCK(restarted.cs_wallet);
+        BOOST_CHECK_EQUAL(restarted.GetMercaturaPQKeyLocatorCount(), 1U);
+        BOOST_CHECK_EQUAL(restarted.GetMercaturaPQState().next_internal_index, 1U);
+        // No subsequent migration transaction or certificate regeneration.
+        const auto after = restarted.GetNewMercaturaPQDestination(true);
+        BOOST_REQUIRE(after);
+        BOOST_CHECK_EQUAL(restarted.GetMercaturaPQState().next_internal_index, 2U);
+    }
+}
+
+BOOST_FIXTURE_TEST_CASE(group_sqlite_authenticated_prefix_recovery, AddressBookSetup)
+{
+    for (int scenario = 0; scenario < 12; ++scenario) {
+        const auto path = m_path_root / fs::u8path(strprintf("prefix-recovery-%d", scenario));
+        CTxDestination destination;
+        {
+            CWallet owner(m_node.chain.get(), "prefix-owner", OpenEncryptionDatabase(path));
+            LOCK(owner.cs_wallet);
+            owner.SetWalletFlag(WALLET_FLAG_DESCRIPTORS | WALLET_FLAG_BLANK_WALLET | WALLET_FLAG_LAST_HARDENED_XPUB_CACHED);
+            BOOST_REQUIRE(owner.InitializeMercaturaPQWallet());
+            BOOST_REQUIRE(owner.GetNewPQGroupDestination("first"));
+            WalletBatch batch(owner.GetDatabase());
+            PQGroupMonitoring certificate;
+            BOOST_REQUIRE(owner.GetDatabase().MakeBatch()->Read(DBKeys::PQGROUP_MONITORING, certificate));
+            auto issued = owner.GetNewPQGroupDestination("appended");
+            BOOST_REQUIRE(issued);
+            destination = *issued;
+            if (scenario == 0) {
+                for (int address = 0; address < 64; ++address) {
+                    const auto rollover = owner.GetNewPQGroupDestination("rollover");
+                    BOOST_REQUIRE(rollover);
+                    destination = *rollover;
+                }
+            }
+            if (scenario == 1) certificate.signature[0] ^= 1;
+            if (scenario == 2) certificate.public_key[0] ^= 1;
+            BOOST_REQUIRE(batch.WritePQGroupMonitoring(certificate));
+            PQGroupRecords records;
+            BOOST_REQUIRE(owner.GetDatabase().MakeBatch()->Read(DBKeys::PQGROUP_RECORDS, records));
+            if (scenario == 3) records.mac[0] ^= 1;
+            if (scenario == 4) records.genesis[0] ^= 1;
+            if (scenario == 3 || scenario == 4) BOOST_REQUIRE(owner.GetDatabase().MakeBatch()->Write(DBKeys::PQGROUP_RECORDS, records));
+            if (scenario == 6 || scenario == 9) {
+                records.issued[scenario == 6 ? 0 : 1].nonce[0] ^= 1;
+                BOOST_REQUIRE(owner.WithMercaturaPQMasterSeed([&](const CKeyingMaterial& seed) {
+                    records.mac = records.Authenticate(seed);
+                    return true;
+                }));
+                BOOST_REQUIRE(owner.GetDatabase().MakeBatch()->Write(DBKeys::PQGROUP_RECORDS, records));
+            }
+            if (scenario == 7) BOOST_REQUIRE(owner.GetDatabase().MakeBatch()->Erase(DBKeys::PQGROUP_REQUIRED));
+            if (scenario == 8) {
+                auto cursor_batch = owner.GetDatabase().MakeBatch();
+                DataStream prefix;
+                prefix << DBKeys::MERCATURA_PQ_KEY_LOCATOR;
+                auto cursor = cursor_batch->GetNewPrefixCursor(prefix);
+                DataStream key, value;
+                BOOST_REQUIRE(cursor->Next(key, value) == DatabaseCursor::Status::MORE);
+                cursor.reset();
+                MercaturaPQKeyLocator locator;
+                value >> locator;
+                ++locator.index;
+                auto state = owner.GetMercaturaPQState();
+                ++state.next_internal_index;
+                BOOST_REQUIRE(cursor_batch->Write(DBKeys::MERCATURA_PQ_STATE, state));
+                DataStream encoded_locator;
+                encoded_locator << locator;
+                BOOST_REQUIRE(cursor_batch->Write(std::span<const std::byte>{key}, std::span<const std::byte>{encoded_locator}));
+            }
+            if (scenario == 10) BOOST_REQUIRE(owner.GetDatabase().MakeBatch()->Erase(DBKeys::PQGROUP_RECORDS));
+            if (scenario == 11) {
+                BOOST_REQUIRE(owner.EncryptWallet(OLD_PASSPHRASE));
+                BOOST_REQUIRE(batch.WritePQGroupMonitoring(certificate));
+            }
+            if (scenario == 5) BOOST_REQUIRE(owner.GetDatabase().MakeBatch()->Write(std::make_pair(DBKeys::TX, Txid{}), uint8_t{0}));
+        }
+        auto wallet = std::make_unique<CWallet>(m_node.chain.get(), "recovered", OpenEncryptionDatabase(path));
+        const auto before = LogicalRecords(*wallet);
+        bilingual_str error;
+        std::vector<bilingual_str> warnings;
+        const auto result = wallet->PopulateWalletFromDB(error, warnings);
+        if (scenario != 0) {
+            BOOST_CHECK(result != DBErrors::LOAD_OK);
+            BOOST_CHECK(LogicalRecords(*wallet) == before);
+        } else {
+            BOOST_REQUIRE(result == DBErrors::LOAD_OK);
+            BOOST_CHECK(wallet->IsMine(destination));
+            BOOST_CHECK(LogicalRecords(*wallet) != before);
+            wallet.reset();
+            CWallet restarted(m_node.chain.get(), "recovered-again", OpenEncryptionDatabase(path));
+            const auto migrated = LogicalRecords(restarted);
+            BOOST_REQUIRE(restarted.PopulateWalletFromDB(error, warnings) == DBErrors::LOAD_OK);
+            BOOST_CHECK(LogicalRecords(restarted) == migrated);
+            BOOST_CHECK(restarted.IsMine(destination));
+        }
+    }
+}
+
+BOOST_FIXTURE_TEST_CASE(group_rollback_recovery_resets_cursor_atomically, AddressBookSetup)
+{
+    const std::vector<EncryptionFault> faults{
+        EncryptionFault::WRITE, EncryptionFault::WRITE_THROW, EncryptionFault::COMMIT,
+    };
+    for (size_t i = 0; i < faults.size() * 2; ++i) {
+        const auto path = m_path_root / fs::u8path(strprintf("rollback-cursor-%d", i));
+        CTxDestination destination;
+        {
+            CWallet owner(m_node.chain.get(), "cursor-owner", OpenEncryptionDatabase(path));
+            LOCK(owner.cs_wallet);
+            owner.SetWalletFlag(WALLET_FLAG_DESCRIPTORS | WALLET_FLAG_BLANK_WALLET | WALLET_FLAG_LAST_HARDENED_XPUB_CACHED);
+            BOOST_REQUIRE(owner.InitializeMercaturaPQWallet());
+            BOOST_REQUIRE(owner.GetNewPQGroupDestination("certified"));
+            PQGroupMonitoring certificate;
+            BOOST_REQUIRE(owner.GetDatabase().MakeBatch()->Read(DBKeys::PQGROUP_MONITORING, certificate));
+            const auto appended = owner.GetNewPQGroupDestination("rollback-appended");
+            BOOST_REQUIRE(appended);
+            destination = *appended;
+            WalletBatch batch(owner.GetDatabase());
+            if (i < faults.size()) {
+                BOOST_REQUIRE(batch.WritePQGroupMonitoring(certificate));
+            } else {
+                BOOST_REQUIRE(owner.GetDatabase().MakeBatch()->Erase(DBKeys::PQGROUP_MONITORING));
+            }
+            CBlockLocator locator;
+            locator.vHave.push_back(Params().GetConsensus().hashGenesisBlock);
+            BOOST_REQUIRE(batch.WritePQGroupCatchup(locator));
+        }
+        auto database = std::make_unique<EncryptionFaultDatabase>(OpenEncryptionDatabase(path));
+        auto& control = database->control;
+        auto wallet = std::make_unique<CWallet>(m_node.chain.get(), "cursor-recovery", std::move(database));
+        const auto before = LogicalRecords(*wallet);
+        control.fault = faults[i % faults.size()];
+        control.record = faults[i % faults.size()] == EncryptionFault::COMMIT ? "" : "mercaturapqgroupcatchup";
+        bilingual_str error;
+        std::vector<bilingual_str> warnings;
+        BOOST_CHECK(wallet->PopulateWalletFromDB(error, warnings) != DBErrors::LOAD_OK);
+        BOOST_CHECK_EQUAL(control.hits, 1U);
+        BOOST_CHECK(LogicalRecords(*wallet) == before);
+        BOOST_CHECK(wallet->GetPQGroupScripts().empty());
+        wallet.reset();
+        CWallet recovered(m_node.chain.get(), "cursor-retry", OpenEncryptionDatabase(path));
+        BOOST_REQUIRE(recovered.PopulateWalletFromDB(error, warnings) == DBErrors::LOAD_OK);
+        BOOST_CHECK(recovered.IsMine(destination));
+        CBlockLocator locator;
+        BOOST_REQUIRE(WalletBatch(recovered.GetDatabase()).ReadPQGroupCatchup(locator));
+        BOOST_CHECK(locator.IsNull());
+    }
+}
+
+BOOST_FIXTURE_TEST_CASE(group_monitoring_rejects_unpublished_native_locator, AddressBookSetup)
+{
+    const auto path = m_path_root / "unpublished-native-locator";
+    CWallet owner(m_node.chain.get(), "unpublished-native", OpenEncryptionDatabase(path));
+    LOCK(owner.cs_wallet);
+    owner.SetWalletFlag(WALLET_FLAG_DESCRIPTORS | WALLET_FLAG_BLANK_WALLET | WALLET_FLAG_LAST_HARDENED_XPUB_CACHED);
+    BOOST_REQUIRE(owner.InitializeMercaturaPQWallet());
+    MercaturaPQKeyCommitment commitment;
+    BOOST_REQUIRE(owner.WithMercaturaPQMasterSeed([&](const CKeyingMaterial& seed) {
+        auto child = DeriveMercaturaPQChildSeed(std::span<const unsigned char, 32>{seed.data(), 32},
+            Params().GetConsensus().hashGenesisBlock, 0, 0, 0);
+        if (!child) return false;
+        mercaweave::KeyPair key(*child);
+        memory_cleanse(child->data(), child->size());
+        return ComputeMercaturaPQKeyCommitmentV1(commitment, key.pk);
+    }));
+    // Model an unpublished locator left in memory after a native issuance error.
+    // Its key derives correctly, but the authoritative counter never advanced.
+    BOOST_REQUIRE(owner.LoadMercaturaPQKeyLocator(commitment, MercaturaPQKeyLocator{0, 0, 0}));
+    BOOST_CHECK(!owner.ValidateMercaturaPQKeyLocators());
+    const auto before = LogicalRecords(owner);
+    BOOST_CHECK(!owner.GetNewPQGroupDestination("invalid-anchor"));
+    BOOST_CHECK(LogicalRecords(owner) == before);
+    BOOST_CHECK(owner.GetPQGroupScripts().empty());
+}
+
+BOOST_FIXTURE_TEST_CASE(group_recovery_commit_failure_disconnects_without_wallet_lock, AddressBookSetup)
+{
+    const auto path = m_path_root / "recovery-commit-failure";
+    {
+        CWallet owner(m_node.chain.get(), "recovery-owner", OpenEncryptionDatabase(path));
+        LOCK(owner.cs_wallet);
+        owner.SetWalletFlag(WALLET_FLAG_DESCRIPTORS | WALLET_FLAG_BLANK_WALLET | WALLET_FLAG_LAST_HARDENED_XPUB_CACHED);
+        BOOST_REQUIRE(owner.InitializeMercaturaPQWallet());
+        const auto destination = owner.GetNewPQGroupDestination("legacy");
+        BOOST_REQUIRE(destination);
+        CMutableTransaction transaction;
+        transaction.vin.emplace_back(COutPoint{Txid::FromUint256(uint256::ONE), 0});
+        transaction.vout.emplace_back(100, GetScriptForDestination(*destination));
+        CWalletTx wtx{MakeTransactionRef(transaction), TxStateInactive{}};
+        BOOST_REQUIRE(owner.GetDatabase().MakeBatch()->Write(std::make_pair(DBKeys::TX, Txid{}), wtx));
+        BOOST_REQUIRE(owner.GetDatabase().MakeBatch()->Erase(DBKeys::PQGROUP_MONITORING));
+    }
+    auto database = std::make_unique<EncryptionFaultDatabase>(OpenEncryptionDatabase(path));
+    auto& control = database->control;
+    WalletContext context;
+    context.chain = m_node.chain.get();
+    context.args = m_node.args;
+    control.fault = EncryptionFault::COMMIT;
+    bilingual_str error;
+    std::vector<bilingual_str> warnings;
+    auto wallet = CWallet::LoadExisting(context, "recovery-failure", std::move(database), error, warnings);
+    BOOST_CHECK(!wallet);
+    BOOST_CHECK(!error.empty());
+    CWallet inspected(m_node.chain.get(), "recovery-inspection", OpenEncryptionDatabase(path));
+    BOOST_CHECK(!inspected.GetDatabase().MakeBatch()->Exists(DBKeys::PQGROUP_MONITORING));
 }
 
 BOOST_AUTO_TEST_SUITE_END()

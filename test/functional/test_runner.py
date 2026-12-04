@@ -156,6 +156,7 @@ MERCATURA_SCRIPTS = [
     'mercatura_three_node_pq.py',
     'mercatura_wallet_backup_restore.py',
     'wallet_mercatura_pq_encryption.py',
+    'wallet_pqgroup_migration.py',
     'mercatura_wallet_encryption.py',
     'mercatura_wallet_encryption_persistence.py',
     'mercatura_wallet_historical_recovery.py',

@@ -406,7 +406,7 @@ public:
 
     [[nodiscard]] bool GetDescriptorString(std::string& out, bool priv) const;
 
-    void UpgradeDescriptorCache();
+    void UpgradeDescriptorCache(WalletBatch* batch = nullptr);
 };
 
 /** struct containing information needed for migrating legacy wallets to descriptor wallets */

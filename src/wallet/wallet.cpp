@@ -632,7 +632,7 @@ const CWalletTx* CWallet::GetWalletTx(const Txid& hash) const
     return &(it->second);
 }
 
-void CWallet::UpgradeDescriptorCache()
+void CWallet::UpgradeDescriptorCache(WalletBatch* batch)
 {
     if (!IsWalletFlagSet(WALLET_FLAG_DESCRIPTORS) || IsLocked() || IsWalletFlagSet(WALLET_FLAG_LAST_HARDENED_XPUB_CACHED)) {
         return;
@@ -640,9 +640,13 @@ void CWallet::UpgradeDescriptorCache()
 
     for (ScriptPubKeyMan* spkm : GetAllScriptPubKeyMans()) {
         DescriptorScriptPubKeyMan* desc_spkm = dynamic_cast<DescriptorScriptPubKeyMan*>(spkm);
-        desc_spkm->UpgradeDescriptorCache();
+        desc_spkm->UpgradeDescriptorCache(batch);
     }
-    SetWalletFlag(WALLET_FLAG_LAST_HARDENED_XPUB_CACHED);
+    if (batch) {
+        SetWalletFlagWithDB(*batch, WALLET_FLAG_LAST_HARDENED_XPUB_CACHED);
+    } else {
+        SetWalletFlag(WALLET_FLAG_LAST_HARDENED_XPUB_CACHED);
+    }
 }
 
 /* Given a wallet passphrase string and an unencrypted master key, determine the proper key
@@ -1145,10 +1149,11 @@ bool CWallet::EncryptWallet(const SecureString& strWalletPassphrase, bilingual_s
     return true;
 }
 
-DBErrors CWallet::ReorderTransactions()
+DBErrors CWallet::ReorderTransactions(WalletBatch* transaction)
 {
     LOCK(cs_wallet);
-    WalletBatch batch(GetDatabase());
+    WalletBatch local_batch(GetDatabase());
+    WalletBatch& batch = transaction ? *transaction : local_batch;
 
     // Old wallets didn't have any defined order for transactions
     // Probably a bad idea to change the output of this
@@ -1197,7 +1202,7 @@ DBErrors CWallet::ReorderTransactions()
                 return DBErrors::LOAD_FAIL;
         }
     }
-    batch.WriteOrderPosNext(nOrderPosNext);
+    if (!batch.WriteOrderPosNext(nOrderPosNext)) return DBErrors::LOAD_FAIL;
 
     return DBErrors::LOAD_OK;
 }
@@ -1428,6 +1433,7 @@ bool CWallet::LoadToWallet(const Txid& hash, const UpdateWalletTxFn& fill_wtx)
     const auto& ins = mapWallet.emplace(std::piecewise_construct, std::forward_as_tuple(hash), std::forward_as_tuple(nullptr, TxStateInactive{}));
     CWalletTx& wtx = ins.first->second;
     if (!fill_wtx(wtx, ins.second)) {
+        if (ins.second) mapWallet.erase(ins.first);
         return false;
     }
     // If wallet doesn't have a chain (e.g when using bitcoin-wallet tool),
@@ -4600,6 +4606,22 @@ std::shared_ptr<CWallet> CWallet::CreateNew(WalletContext& context, const std::s
     return walletInstance;
 }
 
+// Check the inherited network boundary before database loading can migrate
+// authenticated metadata. AttachChain repeats this check for other entry points.
+static bool CheckWalletChain(CWallet& wallet, interfaces::Chain& chain, bilingual_str& error)
+{
+    if (!gArgs.GetBoolArg("-walletcrosschain", DEFAULT_WALLETCROSSCHAIN)) {
+        WalletBatch batch(wallet.GetDatabase());
+        CBlockLocator locator;
+        if (batch.ReadBestBlock(locator) && !locator.vHave.empty() && chain.getHeight() &&
+            chain.getBlockHash(0) != locator.vHave.back()) {
+            error = Untranslated("Wallet files should not be reused across chains. Restart bitcoind with -walletcrosschain to override.");
+            return false;
+        }
+    }
+    return true;
+}
+
 std::shared_ptr<CWallet> CWallet::LoadExisting(WalletContext& context, const std::string& name, std::unique_ptr<WalletDatabase> database, bilingual_str& error, std::vector<bilingual_str>& warnings)
 {
     interfaces::Chain* chain = context.chain;
@@ -4612,11 +4634,38 @@ std::shared_ptr<CWallet> CWallet::LoadExisting(WalletContext& context, const std
         return nullptr;
     }
 
+    if (chain && !CheckWalletChain(*walletInstance, *chain, error)) return nullptr;
+
     // Load wallet
     auto nLoadWalletRet = walletInstance->PopulateWalletFromDB(error, warnings);
     bool rescan_required = nLoadWalletRet == DBErrors::NEED_RESCAN;
     if (nLoadWalletRet != DBErrors::LOAD_OK && nLoadWalletRet != DBErrors::NONCRITICAL_ERROR && !rescan_required) {
         return nullptr;
+    }
+
+    std::optional<PQGroupAuthentication> recovery_authentication;
+    if (nLoadWalletRet != DBErrors::LOAD_OK) {
+        LOCK(walletInstance->cs_wallet);
+        if (walletInstance->m_pq_group_records && !walletInstance->m_mercatura_pq_master_seed.empty()) {
+            // Recoverable transaction errors must retain ordinary rescan behavior.
+            // This wallet is still private to the loader. Authenticate ownership
+            // for discovery, retaining all migration writes until recovery succeeds.
+            try {
+                auto staged = walletInstance->PreparePQGroupAuthentication(walletInstance->m_mercatura_pq_master_seed);
+                if (!staged) {
+                    error = Untranslated("Wallet corrupted: PQ group authentication failed");
+                    return nullptr;
+                }
+                recovery_authentication.emplace(std::move(*staged));
+                walletInstance->m_pq_group_index.swap(recovery_authentication->index);
+                walletInstance->m_txos.merge(recovery_authentication->txos);
+                walletInstance->m_pq_group_verified = true;
+                walletInstance->MarkDirty();
+            } catch (const std::exception& e) {
+                error = Untranslated(e.what());
+                return nullptr;
+            }
+        }
     }
 
     if (walletInstance->IsWalletFlagSet(WALLET_FLAG_DISABLE_PRIVATE_KEYS)) {
@@ -4638,6 +4687,22 @@ std::shared_ptr<CWallet> CWallet::LoadExisting(WalletContext& context, const std
         return nullptr;
     }
 
+    if (recovery_authentication && (!rescan_required || chain)) {
+        WAIT_LOCK(walletInstance->cs_wallet, lock);
+        // Restore the staged index before the final atomic commit/publication.
+        walletInstance->m_pq_group_index.swap(recovery_authentication->index);
+        walletInstance->m_pq_group_verified = false;
+        try {
+            walletInstance->CommitPQGroupAuthentication(*recovery_authentication);
+        } catch (const std::exception& e) {
+            lock.unlock();
+            AssertLockNotHeld(walletInstance->cs_wallet);
+            walletInstance->DisconnectChainNotifications();
+            error = Untranslated(e.what());
+            return nullptr;
+        }
+    }
+
     WITH_LOCK(walletInstance->cs_wallet, walletInstance->LogStats());
 
     return walletInstance;
@@ -4651,19 +4716,7 @@ bool CWallet::AttachChain(const std::shared_ptr<CWallet>& walletInstance, interf
     assert(!walletInstance->m_chain || walletInstance->m_chain == &chain);
     walletInstance->m_chain = &chain;
 
-    // Unless allowed, ensure wallet files are not reused across chains:
-    if (!gArgs.GetBoolArg("-walletcrosschain", DEFAULT_WALLETCROSSCHAIN)) {
-        WalletBatch batch(walletInstance->GetDatabase());
-        CBlockLocator locator;
-        if (batch.ReadBestBlock(locator) && locator.vHave.size() > 0 && chain.getHeight()) {
-            // Wallet is assumed to be from another chain, if genesis block in the active
-            // chain differs from the genesis block known to the wallet.
-            if (chain.getBlockHash(0) != locator.vHave.back()) {
-                error = Untranslated("Wallet files should not be reused across chains. Restart bitcoind with -walletcrosschain to override.");
-                return false;
-            }
-        }
-    }
+    if (!CheckWalletChain(*walletInstance, chain, error)) return false;
 
     // Register wallet with validationinterface. It's done before rescan to avoid
     // missing block connections during the rescan.

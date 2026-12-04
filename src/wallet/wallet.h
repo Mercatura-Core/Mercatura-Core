@@ -501,6 +501,23 @@ private:
     // Empty in production: GetStrongRandBytes is mandatory. Only the guarded
     // fixture friend can inject deterministic/failing entropy for tests.
     mercaweave::RandomSource m_pq_group_test_entropy GUARDED_BY(cs_wallet);
+    friend class WalletBatch;
+    struct PQGroupMonitoringUpdate {
+        PQGroupMonitoring certificate;
+        MercaturaPQWalletState state;
+        std::map<MercaturaPQKeyCommitment, MercaturaPQKeyLocator> locators;
+        bool reserve_anchor{false};
+    };
+    struct PQGroupAuthentication {
+        std::map<CScript, size_t> index;
+        std::unordered_map<COutPoint, WalletTXO, SaltedOutpointHasher> txos;
+        std::optional<PQGroupMonitoringUpdate> monitoring;
+    };
+    std::optional<PQGroupMonitoringUpdate> PreparePQGroupMonitoring(const PQGroupRecords&, const CKeyingMaterial&) const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    bool WritePQGroupMonitoring(const PQGroupRecords&, const PQGroupMonitoringUpdate&, bool write_records, WalletBatch* batch = nullptr) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    void PublishPQGroupMonitoring(PQGroupMonitoringUpdate&) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    std::optional<PQGroupAuthentication> PreparePQGroupAuthentication(const CKeyingMaterial&) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    bool CommitPQGroupAuthentication(PQGroupAuthentication&, bool persist = true) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
     bool AuthenticatePQGroups(const CKeyingMaterial&) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
     bool VerifyPQGroupMonitoring(const PQGroupRecords&) const EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
     bool PersistPQGroupMonitoring(const PQGroupRecords&, const CKeyingMaterial&) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
@@ -606,7 +623,7 @@ public:
     bool WithMercaturaPQMasterSeed(
         std::function<bool(const CKeyingMaterial&)> cb) const;
 
-    bool LoadPQGroupRecords(const PQGroupRecords&) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    bool LoadPQGroupRecords(const PQGroupRecords&, bool defer_authentication = false) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
     bool LoadPQGroupMonitoring(const PQGroupMonitoring&) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
     bool MercaWeaveAvailable() const;
     bool MercaWeaveActive() const;
@@ -727,7 +744,7 @@ public:
     double ScanningProgress() const { return fScanningWallet ? (double) m_scanning_progress : 0; }
 
     //! Upgrade DescriptorCaches
-    void UpgradeDescriptorCache() EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
+    void UpgradeDescriptorCache(WalletBatch* batch = nullptr) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
 
     //! Marks destination as previously spent.
     void LoadAddressPreviouslySpent(const CTxDestination& dest) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
@@ -756,7 +773,7 @@ public:
      * @return next transaction order id
      */
     int64_t IncOrderPosNext(WalletBatch *batch = nullptr) EXCLUSIVE_LOCKS_REQUIRED(cs_wallet);
-    DBErrors ReorderTransactions();
+    DBErrors ReorderTransactions(WalletBatch* batch = nullptr);
 
     void MarkDirty();
 

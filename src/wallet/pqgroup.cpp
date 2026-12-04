@@ -98,55 +98,85 @@ bool CWallet::VerifyPQGroupMonitoring(const PQGroupRecords& records) const
         MONITORING_CONTEXT.size(), certificate.public_key.data(), certificate.public_key.size()) == 1;
 }
 
-bool CWallet::PersistPQGroupMonitoring(const PQGroupRecords& records, const CKeyingMaterial& seed)
+std::optional<CWallet::PQGroupMonitoringUpdate> CWallet::PreparePQGroupMonitoring(
+    const PQGroupRecords& records, const CKeyingMaterial& seed) const
 {
     AssertLockHeld(cs_wallet);
-    if (seed.size() != 32 || !m_mercatura_pq_state) return false;
-    // Reuse an independently stored native PQ public commitment as the trust
-    // anchor. Group-only wallets reserve one internal native key atomically.
-    auto locators = m_mercatura_pq_key_locators;
-    auto state = *m_mercatura_pq_state;
-    const bool reserve_anchor = locators.empty();
-    if (reserve_anchor && state.next_internal_index == std::numeric_limits<uint32_t>::max()) return false;
-    const MercaturaPQKeyLocator locator = reserve_anchor
-        ? MercaturaPQKeyLocator{state.account, 1, state.next_internal_index}
-        : locators.begin()->second;
+    if (seed.size() != 32 || !m_mercatura_pq_state || !ValidateMercaturaPQKeyLocators()) return {};
+    PQGroupMonitoringUpdate update;
+    update.locators = m_mercatura_pq_key_locators;
+    update.state = *m_mercatura_pq_state;
+    update.reserve_anchor = update.locators.empty();
+    if (update.reserve_anchor && update.state.next_internal_index == std::numeric_limits<uint32_t>::max()) return {};
+    const MercaturaPQKeyLocator locator = update.reserve_anchor
+        ? MercaturaPQKeyLocator{update.state.account, 1, update.state.next_internal_index}
+        : update.locators.begin()->second;
     auto child = DeriveMercaturaPQChildSeed(std::span<const unsigned char, 32>{seed.data(), 32},
         Params().GetConsensus().hashGenesisBlock, locator.account, locator.branch, locator.index);
-    if (!child) return false;
+    if (!child) return {};
     Wipe clean_child{child->data(), child->size()};
     mercaweave::KeyPair key(*child);
     MercaturaPQKeyCommitment commitment;
-    if (!ComputeMercaturaPQKeyCommitmentV1(commitment, key.pk)) return false;
-    if (reserve_anchor) {
-        locators.emplace(commitment, locator);
-        ++state.next_internal_index;
-    } else if (commitment != locators.begin()->first) {
-        return false;
+    if (!ComputeMercaturaPQKeyCommitmentV1(commitment, key.pk)) return {};
+    if (update.reserve_anchor) {
+        update.locators.emplace(commitment, locator);
+        ++update.state.next_internal_index;
+    } else if (commitment != update.locators.begin()->first) {
+        return {};
     }
-    PQGroupMonitoring certificate;
-    certificate.public_key = key.pk;
+    update.certificate.public_key = key.pk;
     const auto message = mercaweave::SerializeBytes(records);
     mercaweave::B32 randomness;
     Wipe clean_randomness{randomness.data(), randomness.size()};
     GetStrongRandBytes(randomness);
+    auto& certificate = update.certificate;
+    const auto* context = reinterpret_cast<const unsigned char*>(MONITORING_CONTEXT.data());
     if (mercatura_mldsa65_sign(certificate.signature.data(), certificate.signature.size(),
-        message.data(), message.size(), reinterpret_cast<const unsigned char*>(MONITORING_CONTEXT.data()),
-        MONITORING_CONTEXT.size(), randomness.data(), randomness.size(), key.sk.data(), key.sk.size()) != 1) return false;
-    WalletBatch batch(GetDatabase());
-    if (!batch.TxnBegin()) return false;
-    const auto flags = GetWalletFlags() | WALLET_FLAG_MERCAWEAVE;
-    if (!batch.WriteWalletFlags(flags) || !batch.WritePQGroupRecords(records) ||
-        !batch.WritePQGroupMonitoring(certificate) ||
-        (reserve_anchor && (!batch.WriteMercaturaPQKeyLocator(commitment, locator) ||
-                            !batch.WriteMercaturaPQState(state))) || !batch.TxnCommit()) {
-        batch.TxnAbort();
+        message.data(), message.size(), context, MONITORING_CONTEXT.size(),
+        randomness.data(), randomness.size(), key.sk.data(), key.sk.size()) != 1) return {};
+    // Verify the complete staged trust anchor and signature before opening a transaction.
+    if (!update.locators.contains(commitment) || update.locators.at(commitment) != locator ||
+        mercatura_mldsa65_verify(certificate.signature.data(), certificate.signature.size(),
+            message.data(), message.size(), context, MONITORING_CONTEXT.size(),
+            certificate.public_key.data(), certificate.public_key.size()) != 1) return {};
+    return update;
+}
+
+bool CWallet::WritePQGroupMonitoring(const PQGroupRecords& records,
+    const PQGroupMonitoringUpdate& update, bool write_records, WalletBatch* transaction)
+{
+    AssertLockHeld(cs_wallet);
+    WalletBatch local_batch(GetDatabase());
+    WalletBatch& batch = transaction ? *transaction : local_batch;
+    if (!transaction && !batch.TxnBegin()) return false;
+    // Certificate-only migration must never rewrite the grouped range or flags.
+    if ((write_records && (!batch.WriteWalletFlags(GetWalletFlags() | WALLET_FLAG_MERCAWEAVE) ||
+                           !batch.WritePQGroupRecords(records))) ||
+        !batch.WritePQGroupMonitoring(update.certificate) ||
+        (!write_records && !m_pq_group_catchup_locator.IsNull() &&
+            !batch.WritePQGroupCatchup(CBlockLocator{})) ||
+        (update.reserve_anchor && (!batch.WriteMercaturaPQKeyLocator(update.locators.begin()->first, update.locators.begin()->second) ||
+                                  !batch.WriteMercaturaPQState(update.state))) || (!transaction && !batch.TxnCommit())) {
+        if (!transaction) batch.TxnAbort();
         return false;
     }
-    m_wallet_flags = flags;
-    m_mercatura_pq_key_locators.swap(locators);
-    m_mercatura_pq_state = state;
-    m_pq_group_monitoring = certificate;
+    return true;
+}
+
+void CWallet::PublishPQGroupMonitoring(PQGroupMonitoringUpdate& update)
+{
+    AssertLockHeld(cs_wallet);
+    m_mercatura_pq_key_locators.swap(update.locators);
+    m_mercatura_pq_state = update.state;
+    m_pq_group_monitoring = update.certificate;
+}
+
+bool CWallet::PersistPQGroupMonitoring(const PQGroupRecords& records, const CKeyingMaterial& seed)
+{
+    auto update = PreparePQGroupMonitoring(records, seed);
+    if (!update || !WritePQGroupMonitoring(records, *update, /*write_records=*/true)) return false;
+    PublishPQGroupMonitoring(*update);
+    m_wallet_flags |= WALLET_FLAG_MERCAWEAVE;
     return true;
 }
 
@@ -175,62 +205,116 @@ mercaweave::H48 PQGroupRecords::Authenticate(std::span<const unsigned char> seed
         .Write(metadata.bytes).Finalize(result);
     return result;
 }
-bool CWallet::AuthenticatePQGroups(const CKeyingMaterial& seed)
+std::optional<CWallet::PQGroupAuthentication> CWallet::PreparePQGroupAuthentication(const CKeyingMaterial& seed)
 {
     AssertLockHeld(cs_wallet);
-    if (!m_pq_group_records) return true;
-    decltype(m_pq_group_index) staged_index;
+    PQGroupAuthentication staged;
+    if (!m_pq_group_records) return staged;
     const auto& records = *m_pq_group_records;
     if ((m_group_execution && records.genesis != m_group_execution->Genesis()) ||
         records.genesis != Network() || !records.StructurallyValid() || seed.size() != 32 ||
-        !TimingResistantEqual(records.Authenticate(seed),records.mac)) return false;
+        !TimingResistantEqual(records.Authenticate(seed), records.mac)) return {};
     try {
         for (size_t i = 0; i < records.issued.size(); ++i) {
             const auto& record = records.issued[i];
-            if (DeriveRecord(seed,records.genesis,record.account,record.purpose,record.group,record.address) != record)
-                return false;
-            staged_index.emplace(record.Script(records.genesis),i);
+            if (DeriveRecord(seed, records.genesis, record.account, record.purpose, record.group, record.address) != record)
+                return {};
+            staged.index.emplace(record.Script(records.genesis), i);
         }
-    } catch (const mercaweave::Failure&) { return false; }
-    // Only a successful seed/MAC/derivation check may establish durable public
-    // monitoring. Never sign or repair arbitrary loaded metadata.
-    if (!m_pq_group_monitoring && !PersistPQGroupMonitoring(records, seed))
-        throw std::runtime_error("Unable to persist PQ group public monitoring migration; wallet remains locked.");
-    if (!VerifyPQGroupMonitoring(records)) return false;
-    // Public monitoring never replaces private authority: independently bind
-    // the certificate's native signer back to this decrypted seed on unlock.
-    MercaturaPQKeyCommitment signer;
-    if (!ComputeMercaturaPQKeyCommitmentV1(signer, m_pq_group_monitoring->public_key)) return false;
-    const auto locator = GetMercaturaPQKeyLocator(signer);
-    if (!locator) return false;
-    auto child = DeriveMercaturaPQChildSeed(std::span<const unsigned char, 32>{seed.data(), 32},
-        Params().GetConsensus().hashGenesisBlock, locator->account, locator->branch, locator->index);
-    if (!child) return false;
-    Wipe clean_child{child->data(), child->size()};
-    mercaweave::KeyPair key(*child);
-    if (key.pk != m_pq_group_monitoring->public_key) return false;
-    // Ownership and the output index are published together under cs_wallet.
-    // Retain the previous state if refreshing outputs throws (e.g. allocation).
-    auto previous_txos = m_txos;
+    } catch (const mercaweave::Failure&) { return {}; }
+
+    bool monitoring_valid{false};
+    if (m_pq_group_monitoring) {
+        // Even rollback recovery requires this independently stored native signer
+        // to derive from the authenticated private seed.
+        MercaturaPQKeyCommitment signer;
+        if (!ComputeMercaturaPQKeyCommitmentV1(signer, m_pq_group_monitoring->public_key)) return {};
+        const auto locator = GetMercaturaPQKeyLocator(signer);
+        if (!locator) return {};
+        auto child = DeriveMercaturaPQChildSeed(std::span<const unsigned char, 32>{seed.data(), 32},
+            Params().GetConsensus().hashGenesisBlock, locator->account, locator->branch, locator->index);
+        if (!child) return {};
+        Wipe clean_child{child->data(), child->size()};
+        mercaweave::KeyPair key(*child);
+        if (key.pk != m_pq_group_monitoring->public_key) return {};
+        monitoring_valid = VerifyPQGroupMonitoring(records);
+        if (!monitoring_valid) {
+            // v1.0.0 only appends issued records. Prove that the existing
+            // certificate authenticates an exact earlier prefix, including its
+            // seed-authenticated MAC. A damaged signature cannot authorize repair.
+            auto prefix = records;
+            bool authenticated_prefix{false};
+            while (!prefix.issued.empty()) {
+                prefix.issued.pop_back();
+                prefix.mac = prefix.Authenticate(seed);
+                if (VerifyPQGroupMonitoring(prefix)) {
+                    authenticated_prefix = true;
+                    break;
+                }
+            }
+            if (!authenticated_prefix) return {};
+        }
+    }
+    if (!monitoring_valid) {
+        staged.monitoring = PreparePQGroupMonitoring(records, seed);
+        if (!staged.monitoring) throw std::runtime_error("Unable to stage PQ group public monitoring migration; wallet remains locked.");
+    }
+
+    // Collect new output nodes under the staged ownership index, without
+    // publishing ownership or allocating after the durable commit.
+    m_pq_group_index.swap(staged.index);
     const bool previously_verified = m_pq_group_verified;
-    m_pq_group_index.swap(staged_index);
     m_pq_group_verified = true;
     try {
-        RefreshAllTXOs();
+        for (const auto& [_, wtx] : mapWallet) {
+            for (uint32_t i = 0; i < wtx.tx->vout.size(); ++i) {
+                const COutPoint outpoint{wtx.GetHash(), i};
+                const auto& output = wtx.tx->vout[i];
+                if (!m_txos.contains(outpoint) && IsMine(output))
+                    staged.txos.emplace(outpoint, WalletTXO{wtx, output});
+            }
+        }
+        m_txos.reserve(m_txos.size() + staged.txos.size());
     } catch (...) {
-        // RefreshAllTXOs only inserts; remove any entries added before failure.
-        std::erase_if(m_txos, [&](const auto& entry) { return !previous_txos.contains(entry.first); });
-        m_pq_group_index.swap(staged_index);
+        m_pq_group_index.swap(staged.index);
         m_pq_group_verified = previously_verified;
         throw;
     }
+    m_pq_group_index.swap(staged.index);
+    m_pq_group_verified = previously_verified;
+    return staged;
+}
+
+bool CWallet::CommitPQGroupAuthentication(PQGroupAuthentication& staged, bool persist)
+{
+    AssertLockHeld(cs_wallet);
+    if (!m_pq_group_records) return true;
+    if (staged.monitoring) {
+        if (persist && !WritePQGroupMonitoring(*m_pq_group_records, *staged.monitoring, /*write_records=*/false))
+            throw std::runtime_error("Unable to persist PQ group public monitoring migration; wallet remains locked.");
+        // An inherited cursor cannot attest discovery for a newly certified
+        // range. Recover its history conservatively from activation.
+        if (!m_pq_group_catchup_locator.IsNull()) {
+            m_pq_group_catchup_locator = CBlockLocator{};
+            m_pq_group_catchup_pending = true;
+        }
+        PublishPQGroupMonitoring(*staged.monitoring);
+    }
+    const bool previously_verified = m_pq_group_verified;
+    m_pq_group_index.swap(staged.index);
+    m_txos.merge(staged.txos);
+    m_pq_group_verified = true;
     MarkDirty();
-    // Publish only after authentication and output indexing have committed.
-    // Relocking retains this public ownership; repeated unlocks need no refresh.
     if (!previously_verified) NotifyOwnershipChanged();
     return true;
 }
-bool CWallet::LoadPQGroupRecords(const PQGroupRecords& records)
+
+bool CWallet::AuthenticatePQGroups(const CKeyingMaterial& seed)
+{
+    auto staged = PreparePQGroupAuthentication(seed);
+    return staged && CommitPQGroupAuthentication(*staged);
+}
+bool CWallet::LoadPQGroupRecords(const PQGroupRecords& records, bool defer_authentication)
 {
     AssertLockHeld(cs_wallet);
     if ((!m_group_execution && !IsWalletFlagSet(WALLET_FLAG_MERCAWEAVE)) || m_pq_group_records || !records.StructurallyValid() ||
@@ -246,7 +330,7 @@ bool CWallet::LoadPQGroupRecords(const PQGroupRecords& records)
     // The record contains issued ranges, not a trustworthy creation timestamp.
     // A conservative birthday preserves rescan recovery of every known range.
     MaybeUpdateBirthTime(0);
-    if (!m_mercatura_pq_master_seed.empty()) return AuthenticatePQGroups(m_mercatura_pq_master_seed);
+    if (!m_mercatura_pq_master_seed.empty()) return defer_authentication || AuthenticatePQGroups(m_mercatura_pq_master_seed);
     if (m_pq_group_monitoring) {
         if (!VerifyPQGroupMonitoring(records)) return false;
         for (size_t i = 0; i < records.issued.size(); ++i)
