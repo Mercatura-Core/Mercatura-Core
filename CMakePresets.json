@@ -3,7 +3,7 @@
   "configurePresets": [
     {
       "name": "mainnet-qualification",
-      "displayName": "Mercatura v1.0.2 mainnet GUI/wallet qualification",
+      "displayName": "Mercatura v1.0.3 mainnet GUI/wallet qualification",
       "binaryDir": "${sourceDir}/build-mainnet-qualification",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Release",

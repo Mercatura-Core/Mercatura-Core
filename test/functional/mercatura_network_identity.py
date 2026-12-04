@@ -186,8 +186,8 @@ class MercaturaNetworkIdentityTest(BitcoinTestFramework):
                 )
 
                 version = json.loads(self.cli(datadir, chain, port, "getnetworkinfo").stdout)
-                assert_equal(version["version"], 10002)
-                assert_equal(version["subversion"], "/MercaturaCore:1.0.2/")
+                assert_equal(version["version"], 10003)
+                assert_equal(version["subversion"], "/MercaturaCore:1.0.3/")
                 assert_equal(version["networkactive"], False)
 
                 self.cli(
