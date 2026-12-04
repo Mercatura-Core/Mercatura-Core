@@ -32,6 +32,8 @@
 #include <QComboBox>
 #include <QDoubleSpinBox>
 #include <QLabel>
+#include <QInputDialog>
+#include <QMessageBox>
 #include <QLineEdit>
 #include <QListWidget>
 #include <QPushButton>
@@ -61,6 +63,177 @@ Q_DECLARE_METATYPE(wallet::AddressPurpose)
 class MiningTests : public QObject {
     Q_OBJECT
 private Q_SLOTS:
+    void pageOutlivesWalletModel()
+    {
+        TestingSetup setup{ChainType::REGTEST};
+        setup.m_node.notifications->setChainstateLoaded(true);
+        auto node{interfaces::MakeNode(setup.m_node)};
+        auto loader{interfaces::MakeWalletLoader(*setup.m_node.chain, setup.m_args)};
+        setup.m_node.wallet_loader = loader.get();
+        auto& context{*loader->context()};
+        auto wallet{wallet::TestCreateWallet(wallet::CreateMockableWalletDatabase(), context, wallet::WALLET_FLAG_DESCRIPTORS)};
+        QVERIFY(wallet::AddWallet(context, wallet));
+        bilingual_str error;
+        std::vector<bilingual_str> warnings;
+        auto second_wallet{wallet::CWallet::CreateNew(context, "lifetime-second", wallet::CreateMockableWalletDatabase(), wallet::WALLET_FLAG_DESCRIPTORS, error, warnings)};
+        QVERIFY(second_wallet);
+        QVERIFY(wallet::AddWallet(context, second_wallet));
+        OptionsModel options{*node};
+        QVERIFY(options.Init(error));
+        auto client{std::make_unique<ClientModel>(*node, &options)};
+        std::unique_ptr<const PlatformStyle> style{PlatformStyle::instantiate("other")};
+        auto model{std::make_unique<WalletModel>(interfaces::MakeWallet(context, wallet), *client, style.get())};
+        auto second_model{std::make_unique<WalletModel>(interfaces::MakeWallet(context, second_wallet), *client, style.get())};
+        MiningSession session{*node, nullptr, [] { return mining::GpuDiscovery{}; }};
+        MiningPage hidden{model.get()}, visible{second_model.get()};
+        for (auto* page : {&hidden, &visible}) {
+            page->setClientModel(client.get());
+            page->setSession(&session);
+        }
+        hidden.hide();
+        visible.show();
+        auto* hidden_timer{hidden.findChild<QTimer*>(QString{}, Qt::FindDirectChildrenOnly)};
+        auto* visible_timer{visible.findChild<QTimer*>(QString{}, Qt::FindDirectChildrenOnly)};
+        QVERIFY(hidden_timer && visible_timer);
+        QVERIFY(hidden_timer->isActive() && visible_timer->isActive());
+        QVERIFY(session.start(second_model.get(), 1));
+        QTRY_VERIFY_WITH_TIMEOUT(session.stats().hashes > 0, 30000);
+        const auto destination{session.stats().destination};
+        // Queue a page callback before deletion, then destroy the hidden
+        // model while both pages and the other wallet's miner survive.
+        QVERIFY(QMetaObject::invokeMethod(&hidden, [&hidden] { hidden.setPrivacy(true); }, Qt::QueuedConnection));
+        QVERIFY(wallet::RemoveWallet(context, wallet, std::nullopt));
+        model.reset();
+        QVERIFY(!hidden_timer->isActive());
+        QVERIFY(!hidden.findChild<QPushButton*>("startMining")->isEnabled());
+        QVERIFY(!hidden.findChild<QPushButton*>("showMiningDestination")->isEnabled());
+        QVERIFY(!hidden.findChild<QPushButton*>("newMiningDestination")->isEnabled());
+        QVERIFY(!hidden.findChild<QComboBox*>("miningPayoutType")->isEnabled());
+        QCoreApplication::processEvents();
+        // A late timeout/session notification and programmatic control
+        // activation must remain harmless even after timer disconnection.
+        QVERIFY(QMetaObject::invokeMethod(hidden_timer, "timeout", Qt::DirectConnection));
+        QVERIFY(QMetaObject::invokeMethod(&session, "changed", Qt::DirectConnection));
+        hidden.findChild<QPushButton*>("newMiningDestination")->click();
+        hidden.findChild<QPushButton*>("showMiningDestination")->click();
+        hidden.setPrivacy(false);
+        QVERIFY(session.stats().busy);
+        QCOMPARE(session.owner(), second_model.get());
+        QCOMPARE(session.stats().destination, destination);
+        QVERIFY(visible_timer->isActive());
+        // Also cover destruction of the currently visible wallet model.
+        session.shutdown();
+        QVERIFY(wallet::RemoveWallet(context, second_wallet, std::nullopt));
+        second_model.reset();
+        QVERIFY(!visible_timer->isActive());
+        QVERIFY(!visible.findChild<QPushButton*>("startMining")->isEnabled());
+        client.reset();
+        hidden.setPrivacy(true);
+        visible.setPrivacy(true);
+        QCoreApplication::processEvents();
+        setup.m_node.wallet_loader = nullptr;
+    }
+
+    void pageModalLifetime_data()
+    {
+        QTest::addColumn<QString>("control");
+        QTest::addColumn<QString>("action");
+        for (const auto& control : {QString{"newMiningDestination"}, QString{"showMiningDestination"}}) {
+            for (const auto& action : {QString{"cancel-unlock"}, QString{"delete-wallet-unlock"}, QString{"delete-page-unlock"}, QString{"complete"}}) {
+                QTest::newRow((control + "-" + action).toUtf8().constData()) << control << action;
+            }
+        }
+        for (const auto& action : {QString{"delete-wallet-dialog"}, QString{"delete-page-dialog"}, QString{"cancel-dialog"}}) {
+            QTest::newRow(action.toUtf8().constData()) << QString{"showMiningDestination"} << action;
+        }
+        for (const auto& action : {QString{"delete-wallet-error-dialog"}, QString{"delete-page-error-dialog"}}) {
+            QTest::newRow(action.toUtf8().constData()) << QString{"newMiningDestination"} << action;
+        }
+    }
+
+    void pageModalLifetime()
+    {
+        QFETCH(QString, control);
+        QFETCH(QString, action);
+        TestingSetup setup{ChainType::REGTEST, {.extra_args={"-mercaweaveheight=0"}}};
+        setup.m_node.notifications->setChainstateLoaded(true);
+        auto node{interfaces::MakeNode(setup.m_node)};
+        auto loader{interfaces::MakeWalletLoader(*setup.m_node.chain, setup.m_args)};
+        setup.m_node.wallet_loader = loader.get();
+        auto& context{*loader->context()};
+        auto wallet{wallet::TestCreateWallet(wallet::CreateMockableWalletDatabase(), context, wallet::WALLET_FLAG_DESCRIPTORS)};
+        QVERIFY(wallet::AddWallet(context, wallet));
+        const auto address{wallet->GetNewDestination(OutputType::BECH32M, "modal-existing")};
+        QVERIFY(address);
+        const SecureString passphrase{"qt-modal-lifetime-passphrase"};
+        QVERIFY(wallet->EncryptWallet(passphrase));
+        OptionsModel options{*node};
+        bilingual_str error;
+        QVERIFY(options.Init(error));
+        ClientModel client{*node, &options};
+        std::unique_ptr<const PlatformStyle> style{PlatformStyle::instantiate("other")};
+        auto model{std::make_unique<WalletModel>(interfaces::MakeWallet(context, wallet), client, style.get())};
+        auto page{std::make_unique<MiningPage>(model.get())};
+        auto* payout{page->findChild<QComboBox*>("miningPayoutType")};
+        QVERIFY(payout);
+        payout->setCurrentIndex(payout->findData(1));
+        const QString reward_key{QStringLiteral("mining/wallet/") + QString::fromStdString(Params().GetConsensus().hashGenesisBlock.ToString()) +
+            "/" + QString::fromStdString(wallet->GetName()) + "/address"};
+        QSettings{}.remove(reward_key);
+        unsigned int unlocks{0};
+        bool dialog_seen{false};
+        bool wallet_removed{false};
+        const auto remove_model = [&] {
+            QVERIFY(wallet::RemoveWallet(context, wallet, std::nullopt));
+            wallet_removed = true;
+            model.reset();
+        };
+        QTimer modal_action;
+        modal_action.setSingleShot(true);
+        connect(&modal_action, &QTimer::timeout, this, [&] {
+            const bool error_dialog{action.endsWith("error-dialog")};
+            auto* dialog{qobject_cast<QDialog*>(QApplication::activeModalWidget())};
+            dialog_seen = dialog != nullptr;
+            if (!dialog) { page.reset(); return; }
+            if (error_dialog) dialog_seen = qobject_cast<QMessageBox*>(dialog) != nullptr;
+            else dialog_seen = qobject_cast<QInputDialog*>(dialog) != nullptr;
+            if (action == "delete-page-dialog" || action == "delete-page-error-dialog") page.reset();
+            else {
+                if (action == "delete-wallet-dialog" || action == "delete-wallet-error-dialog") remove_model();
+                if (action == "complete") dialog->accept();
+                else dialog->reject();
+            }
+        });
+        connect(model.get(), &WalletModel::requireUnlock, this, [&] {
+            ++unlocks;
+            if (action == "delete-wallet-unlock") remove_model();
+            else if (action == "delete-page-unlock") page.reset();
+            else if (action != "cancel-unlock") {
+                QVERIFY(wallet->Unlock(passphrase));
+                if (action.endsWith("error-dialog")) wallet::GetMockableDatabase(*wallet).m_pass = false;
+                if (control == "showMiningDestination" || action.endsWith("error-dialog")) modal_action.start(0);
+            }
+        });
+        auto* button{page->findChild<QPushButton*>(control)};
+        QVERIFY(button && button->isEnabled());
+        button->click();
+        QCOMPARE(unlocks, 1U);
+        wallet::GetMockableDatabase(*wallet).m_pass = true;
+        // A surviving model must relock, including after page deletion or
+        // cancellation. With the model gone the context is invalidated; only
+        // this fixture retains the unloaded Core wallet, which we lock below.
+        if (model || !dialog_seen) QVERIFY(wallet->IsLocked());
+        else wallet->Lock();
+        if (action.endsWith("dialog") || (action == "complete" && control == "showMiningDestination")) QVERIFY(dialog_seen);
+        if (action == "complete") QVERIFY(!QSettings{}.value(reward_key).toString().isEmpty());
+        else QVERIFY(QSettings{}.value(reward_key).toString().isEmpty());
+        QCoreApplication::processEvents();
+        page.reset();
+        model.reset();
+        if (!wallet_removed) QVERIFY(wallet::RemoveWallet(context, wallet, std::nullopt));
+        setup.m_node.wallet_loader = nullptr;
+    }
+
     void walletNotificationContention()
     {
         TestingSetup setup{ChainType::REGTEST, {.extra_args={"-mercahashv2height=0"}}};

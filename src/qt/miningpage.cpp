@@ -207,12 +207,15 @@ MiningPage::MiningPage(WalletModel* wallet, QWidget* parent, mining::MiningContr
         if (m_copy_destination->isEnabled()) GUIUtil::setClipboard(m_destination->text());
     });
     connect(m_show_destination, &QPushButton::clicked, this, [this, reward_key] {
+        const QPointer<MiningPage> page{this};
+        const QPointer<WalletModel> wallet{m_wallet};
+        if (!wallet) return;
         // A cold encrypted wallet may need to authenticate its public group
         // records before owned v3 addresses can be offered for selection.
         std::unique_ptr<WalletModel::UnlockContext> unlock;
-        if (m_wallet->wallet().isLocked() && m_wallet->wallet().mercaweaveAvailable()) {
-            unlock.reset(new WalletModel::UnlockContext{m_wallet->requestUnlock()});
-            if (!unlock->isValid()) return;
+        if (wallet->wallet().isLocked() && wallet->wallet().mercaweaveAvailable()) {
+            unlock.reset(new WalletModel::UnlockContext{wallet->requestUnlock()});
+            if (!page || !wallet || !unlock->isValid()) return;
         }
         QStringList addresses;
         for (const auto& entry : m_wallet->wallet().getAddresses()) {
@@ -221,15 +224,28 @@ MiningPage::MiningPage(WalletModel* wallet, QWidget* parent, mining::MiningContr
         }
         bool ok{false};
         const auto selected{QInputDialog::getItem(this, tr("Mining reward address"), tr("Wallet address"), addresses, 0, false, &ok)};
+        if (!page || !wallet) return;
         if (ok && !selected.isEmpty()) QSettings{}.setValue(reward_key + "address", selected);
         updateStatus();
     });
     connect(m_new_destination, &QPushButton::clicked, this, [this, reward_key] {
-        auto unlock{m_wallet->requestUnlock()};
-        if (!unlock.isValid()) return;
+        const QPointer<MiningPage> page{this};
+        const QPointer<WalletModel> wallet{m_wallet};
+        if (!wallet) return;
+        auto unlock{wallet->requestUnlock()};
+        if (!page || !wallet || !unlock.isValid()) return;
         auto dest{wallet::GetMiningDestination(m_wallet->wallet(), m_payout->currentData().toInt(), {}, true)};
-        if (!dest) QMessageBox::warning(this, tr("Mining reward address"), QString::fromStdString(util::ErrorString(dest).original));
+        if (!dest) {
+            // The page may be destroyed in exec()'s nested event loop. Qt's
+            // static warning helper uses a stack dialog, which a dying parent
+            // would delete. Let the parent own a heap dialog and guard cleanup.
+            QPointer<QMessageBox> dialog{new QMessageBox{QMessageBox::Warning, tr("Mining reward address"),
+                QString::fromStdString(util::ErrorString(dest).original), QMessageBox::Ok, this}};
+            dialog->exec();
+            if (dialog) delete dialog.data();
+        }
         else QSettings{}.setValue(reward_key + "address", QString::fromStdString(EncodeDestination(*dest)));
+        if (!page || !wallet) return;
         updateStatus();
     });
     connect(m_hardware, &QComboBox::currentIndexChanged, this, [this] { updateStatus(); });
@@ -239,10 +255,13 @@ MiningPage::MiningPage(WalletModel* wallet, QWidget* parent, mining::MiningContr
     connect(m_contexts, &QSpinBox::valueChanged, this, [this] { updateStatus(); });
     connect(m_contexts_v2, &QDoubleSpinBox::valueChanged, this, [this] { updateStatus(); });
     connect(m_refresh_devices, &QPushButton::clicked, this, [this] {
+        const QPointer<MiningPage> page{this};
         if (m_session) m_session->refreshDevices();
+        if (!page) return;
         updateStatus();
     });
     connect(m_start, &QPushButton::clicked, this, [this] {
+        const QPointer<MiningPage> page{this};
         updateStatus(); // Recheck and clamp current resources before reading the selection.
         if (!m_start->isEnabled()) return;
         if (m_session) {
@@ -261,15 +280,27 @@ MiningPage::MiningPage(WalletModel* wallet, QWidget* parent, mining::MiningContr
             }
             m_session->start(m_wallet, workers, hardware);
         }
+        if (!page) return;
         updateStatus();
     });
     connect(m_stop, &QPushButton::clicked, this, [this] {
+        const QPointer<MiningPage> page{this};
         if (m_session) m_session->stop();
+        if (!page) return;
         updateStatus();
     });
-    auto* timer{new QTimer{this}};
-    connect(timer, &QTimer::timeout, this, &MiningPage::updateStatus);
-    timer->start(1000);
+    m_timer = new QTimer{this};
+    connect(m_timer, &QTimer::timeout, this, &MiningPage::updateStatus);
+    if (m_wallet) {
+        connect(m_wallet, &QObject::destroyed, this, [this] {
+            m_wallet = nullptr;
+            m_timer->stop();
+            disconnect(m_timer, nullptr, this, nullptr);
+            // Detach this page without stopping another wallet's shared miner.
+            setSession(nullptr);
+        });
+        m_timer->start(1000);
+    }
     updateStatus();
 }
 void MiningPage::resizeEvent(QResizeEvent* event)

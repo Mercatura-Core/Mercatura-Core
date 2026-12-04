@@ -24,6 +24,7 @@ class QDoubleSpinBox;
 class QComboBox;
 class QGroupBox;
 class QListWidget;
+class QTimer;
 
 class MiningPage : public QWidget {
     Q_OBJECT
@@ -43,9 +44,10 @@ private:
     void updateStatus();
     void resizeEvent(QResizeEvent* event) override;
     QBoxLayout* m_address_actions;
-    WalletModel* const m_wallet;
+    QPointer<WalletModel> m_wallet;
     QPointer<MiningSession> m_session;
-    ClientModel* m_client{nullptr};
+    QPointer<ClientModel> m_client;
+    QTimer* m_timer;
     const mining::MiningController::LimitDetector m_detect_limits;
     mining::WorkerLimits m_limits;
     QLabel* m_hardware_limits;
