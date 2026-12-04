@@ -3988,14 +3988,24 @@ CWallet::GetNewMercaturaPQDestination(
         };
     }
 
+    // Install before constructing the batch: allocation, serialization and
+    // database exceptions must also remove this unpublished locator. The batch
+    // is destroyed first, rolling back any transaction before map cleanup.
+    struct LocatorRollback {
+        decltype(m_mercatura_pq_key_locators)& locators;
+        decltype(locator_it) it;
+        bool committed{false};
+        ~LocatorRollback() noexcept
+        {
+            if (!committed) locators.erase(it);
+        }
+    } rollback{m_mercatura_pq_key_locators, locator_it};
+
     WalletBatch batch{
         GetDatabase()
     };
 
     if (!batch.TxnBegin()) {
-        m_mercatura_pq_key_locators.erase(
-            locator_it);
-
         return util::Error{
             Untranslated(
                 "Error: Could not begin Mercatura PQ wallet database transaction.")
@@ -4009,9 +4019,6 @@ CWallet::GetNewMercaturaPQDestination(
             updated_state)) {
         batch.TxnAbort();
 
-        m_mercatura_pq_key_locators.erase(
-            locator_it);
-
         return util::Error{
             Untranslated(
                 "Error: Could not persist Mercatura PQ destination.")
@@ -4019,8 +4026,7 @@ CWallet::GetNewMercaturaPQDestination(
     }
 
     if (!batch.TxnCommit()) {
-        m_mercatura_pq_key_locators.erase(
-            locator_it);
+        batch.TxnAbort();
 
         return util::Error{
             Untranslated(
@@ -4030,6 +4036,7 @@ CWallet::GetNewMercaturaPQDestination(
 
     // Only advance the authoritative in-memory derivation state
     // after the database transaction has committed successfully.
+    rollback.committed = true;
     m_mercatura_pq_state =
         updated_state;
 
